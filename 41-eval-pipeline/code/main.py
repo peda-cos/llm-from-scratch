@@ -985,6 +985,18 @@ def _predict_text(predictor: Predictor, instruction: str) -> str:
     return prediction
 
 
+def _exp_perplexity(mean_nll: float) -> float:
+    try:
+        perplexity = math.exp(mean_nll)
+    except OverflowError as exc:
+        raise ValueError(
+            "computed perplexity is not finite and positive"
+        ) from exc
+    if not math.isfinite(perplexity) or perplexity <= 0.0:
+        raise ValueError("computed perplexity is not finite and positive")
+    return perplexity
+
+
 def perplexity_eval(
     model: nn.Module,
     tokenizer: InstructionTokenizer,
@@ -1041,9 +1053,7 @@ def perplexity_eval(
     total_nll = float(nll_values.sum().item())
     if not math.isfinite(total_nll):
         raise ValueError("model produced non-finite negative log-likelihood")
-    perplexity = math.exp(total_nll / token_count)
-    if not math.isfinite(perplexity) or perplexity <= 0.0:
-        raise ValueError("computed perplexity is not finite and positive")
+    perplexity = _exp_perplexity(total_nll / token_count)
 
     examples: list[PerplexityExampleResult] = []
     for row, (document, ids) in enumerate(zip(documents, encoded)):
@@ -1058,7 +1068,7 @@ def perplexity_eval(
                 document=document,
                 tokens=row_count,
                 mean_nll=mean_nll,
-                perplexity=math.exp(mean_nll),
+                perplexity=_exp_perplexity(mean_nll),
             )
         )
 
@@ -1987,7 +1997,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output_path=args.output,
             )
             report = run_demo(config)
-        except (TypeError, ValueError) as exc:
+        except (OSError, TypeError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr, flush=True)
             return 2
         if not report.success:

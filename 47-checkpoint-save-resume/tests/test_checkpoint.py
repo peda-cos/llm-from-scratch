@@ -197,3 +197,52 @@ def test_train_state_rejects_unknown_keys() -> None:
 
     with pytest.raises(ValueError, match="keys mismatch"):
         TrainState.from_dict(payload)
+
+
+def _assert_nested_equal(left: object, right: object) -> None:
+    if torch.is_tensor(left) or torch.is_tensor(right):
+        assert isinstance(left, torch.Tensor)
+        assert isinstance(right, torch.Tensor)
+        assert torch.equal(left, right)
+        return
+    if isinstance(left, dict):
+        assert isinstance(right, dict)
+        assert set(left) == set(right)
+        for key in left:
+            _assert_nested_equal(left[key], right[key])
+        return
+    if isinstance(left, (list, tuple)):
+        assert isinstance(right, (list, tuple))
+        assert len(left) == len(right)
+        for left_item, right_item in zip(left, right):
+            _assert_nested_equal(left_item, right_item)
+        return
+    assert left == right
+
+
+def test_malformed_checkpoint_rng_rolls_back_all_state(
+    tmp_path: Path,
+) -> None:
+    model, optimizer, scheduler, state = _build_objects()
+    state = _run_steps(model, optimizer, scheduler, state, 2)
+    path = tmp_path / "checkpoint.pt"
+    save_checkpoint(path, model, optimizer, scheduler, state)
+
+    state = _run_steps(model, optimizer, scheduler, state, 2)
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    payload["rng"]["numpy"]["pos"] = 999
+    torch.save(payload, path)
+
+    expected_params = [parameter.detach().clone() for parameter in model.parameters()]
+    expected_optimizer = optimizer.state_dict()
+    expected_scheduler = scheduler.state_dict()
+    expected_rng = main.capture_rng_state()
+
+    with pytest.raises(ValueError):
+        load_checkpoint(path, model, optimizer, scheduler)
+
+    for parameter, expected in zip(model.parameters(), expected_params):
+        assert torch.equal(parameter.detach(), expected)
+    _assert_nested_equal(optimizer.state_dict(), expected_optimizer)
+    _assert_nested_equal(scheduler.state_dict(), expected_scheduler)
+    assert main.capture_rng_state() == expected_rng

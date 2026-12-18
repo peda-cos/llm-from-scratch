@@ -16,11 +16,12 @@ No network access and no third-party model loader are used.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import re
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import cast
 
@@ -124,6 +125,10 @@ def _validate_sequence_input(
         raise ValueError(
             f"x last dimension {x.shape[-1]} does not match d_model {d_model}"
         )
+    if x.shape[0] < 1:
+        raise ValueError("batch size must be >= 1")
+    if x.shape[1] < 1:
+        raise ValueError("sequence length must be >= 1")
     if x.shape[1] > context_length:
         raise ValueError(
             f"sequence length {x.shape[1]} exceeds context {context_length}"
@@ -132,16 +137,26 @@ def _validate_sequence_input(
 
 
 def _validate_token_input(
-    idx: Tensor, context_length: int | None
+    idx: Tensor,
+    context_length: int | None,
+    vocab_size: int | None = None,
 ) -> tuple[int, int]:
     if idx.ndim != 2:
         raise ValueError(f"idx must have shape (B, T), got {tuple(idx.shape)}")
     if idx.dtype not in (torch.long, torch.int):
         raise TypeError(f"idx must be an integer tensor, got {idx.dtype}")
+    if idx.shape[0] < 1:
+        raise ValueError("batch size must be >= 1")
+    if idx.shape[1] < 1:
+        raise ValueError("sequence length must be >= 1")
     if context_length is not None and idx.shape[1] > context_length:
         raise ValueError(
             f"sequence length {idx.shape[1]} exceeds context {context_length}"
         )
+    if vocab_size is not None and bool(
+        torch.any(idx < 0) or torch.any(idx >= vocab_size)
+    ):
+        raise ValueError(f"token ids must be in [0, {vocab_size})")
     return int(idx.shape[0]), int(idx.shape[1])
 
 
@@ -526,7 +541,9 @@ class GPTModel(nn.Module):
         return self.config.context_length
 
     def forward(self, idx: Tensor) -> Tensor:
-        _, length = _validate_token_input(idx, self.config.context_length)
+        _, length = _validate_token_input(
+            idx, self.config.context_length, self.config.vocab_size
+        )
         token_vectors = self.tok_embed(idx)
         position_vectors = self.pos_embed(self.position_ids[:length])
         x: Tensor = self.embedding_dropout(token_vectors + position_vectors)
@@ -600,7 +617,7 @@ def generate(
     """Autoregressively sample tokens, sliding the active context window."""
     if not isinstance(model, GPTModel):
         raise TypeError("model must be a GPTModel")
-    _validate_token_input(idx, None)
+    _validate_token_input(idx, None, model.config.vocab_size)
     max_new_tokens_value = _require_nonnegative_int(
         "max_new_tokens", max_new_tokens
     )
@@ -729,9 +746,19 @@ def _normal(
 
 def _wrong_shape(shape: tuple[int, ...]) -> tuple[int, ...]:
     if len(shape) == 2:
-        return (shape[0], max(1, shape[1] // 2))
-    first = shape[0] if shape else 1
-    return (max(1, first // 2),)
+        return (shape[0], shape[1] + 1)
+    return (shape[0] + 1,)
+
+
+def _stub_metadata(config: GPTConfig, seed: int) -> dict[str, str]:
+    return {
+        "format": "pt",
+        "source": "module-37-stub",
+        "seed": str(seed),
+        "config": json.dumps(
+            asdict(config), sort_keys=True, separators=(",", ":")
+        ),
+    }
 
 
 def make_stub_safetensors(
@@ -815,11 +842,7 @@ def make_stub_safetensors(
     save_file(
         tensors,
         str(destination),
-        metadata={
-            "format": "pt",
-            "source": "module-37-stub",
-            "seed": str(seed_value),
-        },
+        metadata=_stub_metadata(config, seed_value),
     )
     return StubReport(
         path=destination,
@@ -831,10 +854,17 @@ def make_stub_safetensors(
     )
 
 
-def _inspect_stub(path: Path, seed: int) -> StubReport:
+def _inspect_stub(path: Path, config: GPTConfig, seed: int) -> StubReport:
     if not path.is_file():
         raise FileNotFoundError(f"checkpoint not found: {path}")
     with safe_open(str(path), framework="pt", device="cpu") as handle:
+        metadata = handle.metadata() or {}
+        expected = _stub_metadata(config, seed)
+        if any(metadata.get(key) != value for key, value in expected.items()):
+            raise ValueError(
+                "existing stub does not match the requested config/seed; "
+                "rerun with --regenerate"
+            )
         keys = list(handle.keys())
         parameter_count = 0
         for name in keys:
@@ -925,7 +955,7 @@ class CheckpointLoadError(RuntimeError):
         super().__init__("\n".join(lines))
 
 
-_ATTENTION_BIAS = re.compile(r"h\.\d+\.attn\.bias")
+_ATTENTION_BIAS = re.compile(r"h\.(\d+)\.attn\.bias")
 
 
 def _canonical_source(name: str) -> str:
@@ -974,6 +1004,8 @@ def load_safetensors(
     plan: list[tuple[str, str, bool, tuple[int, ...], tuple[int, ...]]] = []
     present: set[str] = set()
     seen_sources: dict[str, str] = {}
+    lm_head_sources: list[tuple[str, tuple[int, ...]]] = []
+    wte_source: str | None = None
 
     with safe_open(
         str(checkpoint), framework="pt", device="cpu"
@@ -982,19 +1014,39 @@ def load_safetensors(
             canonical = _canonical_source(source)
             previous = seen_sources.get(canonical)
             if previous is not None:
-                raise ValueError(
-                    "checkpoint contains duplicate names after prefix "
-                    f"normalization: {previous!r} and {source!r}"
-                )
+                report.unexpected.append(source)
+                continue
             seen_sources[canonical] = source
             present.add(canonical)
 
-            if _ATTENTION_BIAS.fullmatch(canonical) is not None:
-                report.ignored.append(source)
+            attention_match = _ATTENTION_BIAS.fullmatch(canonical)
+            if attention_match is not None:
+                layer_index = int(attention_match.group(1))
+                source_shape = tuple(
+                    int(dim) for dim in handle.get_slice(source).get_shape()
+                )
+                expected_mask_shape = (
+                    1,
+                    1,
+                    model.config.context_length,
+                    model.config.context_length,
+                )
+                if (
+                    layer_index < model.config.num_layers
+                    and source_shape == expected_mask_shape
+                ):
+                    report.ignored.append(source)
+                else:
+                    report.unexpected.append(source)
                 continue
             if canonical == "lm_head.weight":
-                report.ignored.append(source)
+                source_shape = tuple(
+                    int(dim) for dim in handle.get_slice(source).get_shape()
+                )
+                lm_head_sources.append((source, source_shape))
                 continue
+            if canonical == "wte.weight":
+                wte_source = source
 
             target = name_map.get(canonical)
             if target is None:
@@ -1028,6 +1080,18 @@ def load_safetensors(
                     local_shape,
                 )
             )
+
+        expected_head_shape = (model.config.vocab_size, model.config.d_model)
+        for lm_source, lm_shape in lm_head_sources:
+            if lm_shape != expected_head_shape or wte_source is None:
+                report.unexpected.append(lm_source)
+                continue
+            if torch.equal(
+                handle.get_tensor(lm_source), handle.get_tensor(wte_source)
+            ):
+                report.ignored.append(lm_source)
+            else:
+                report.unexpected.append(lm_source)
 
         report.missing = sorted(
             target
@@ -1131,7 +1195,7 @@ def _ensure_stub(
         return make_stub_safetensors(
             path, config, seed=seed, corrupt_name=corrupt_name
         )
-    return _inspect_stub(path, seed)
+    return _inspect_stub(path, config, seed)
 
 
 def run_demo(

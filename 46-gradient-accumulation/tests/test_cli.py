@@ -47,6 +47,15 @@ def test_cli_writes_curve_and_skill(
     assert all(point["num_steps"] == 2 for point in payload["points"])
 
 
+def test_default_config_resolves_outside_repository_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    workdir = tmp_path / "artifacts"
+    assert main(["--workdir", str(workdir), "--num-steps", "1"]) == 0
+    assert (workdir / "accum-curve.json").is_file()
+
+
 def test_cli_overrides_micro_batch_and_accum_steps(
     tmp_path: Path,
 ) -> None:

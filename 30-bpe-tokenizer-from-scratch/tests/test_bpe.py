@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
+import main as main_module
 from main import (
     BASE_VOCAB_SIZE,
     BYTE_VOCAB_SIZE,
@@ -201,3 +203,40 @@ def test_larger_vocab_compresses_held_out_text(
     assert small.decode(small_ids) == HELD_OUT_TEXT
     assert large.decode(large_ids) == HELD_OUT_TEXT
     assert len(large_ids) < len(small_ids)
+
+
+def test_load_rejects_type_confused_schema_values(
+    tiny: BPETokenizer, tmp_path: Path
+) -> None:
+    path = tmp_path / "model.json"
+    tiny.save(path)
+    base = json.loads(path.read_text(encoding="utf-8"))
+    mutations = [
+        ("version", True),
+        ("byte_vocab_size", 256.0),
+    ]
+    for key, value in mutations:
+        payload = dict(base)
+        payload[key] = value
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError):
+            BPETokenizer.load(path)
+
+    payload = dict(base)
+    payload["specials"] = dict(base["specials"])
+    payload["specials"]["<|endoftext|>"] = float(
+        payload["specials"]["<|endoftext|>"]
+    )
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError):
+        BPETokenizer.load(path)
+
+
+def test_demo_raises_when_round_trip_is_wrong(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(main_module, "load_corpus", lambda path: TINY_CORPUS)
+    monkeypatch.setattr(BPETokenizer, "decode", lambda self, ids: "wrong")
+    args = argparse.Namespace(corpus=Path("unused"), vocab_size=260, curve=False)
+    with pytest.raises(ValueError, match="round-trip failed"):
+        main_module._run_demo(args)

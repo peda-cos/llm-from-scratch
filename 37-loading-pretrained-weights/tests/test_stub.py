@@ -7,6 +7,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file
 
+import main as main_module
 from main import (
     GPTConfig,
     make_pretrained_to_local,
@@ -102,7 +103,7 @@ def test_stub_corrupts_exactly_one_shape(tmp_path: Path) -> None:
     tensors = load_file(str(path))
     clean = load_file(str(clean_path))
     assert set(tensors) == set(make_pretrained_to_local(config.num_layers))
-    assert tensors["h.0.attn.c_attn.weight"].shape == (16, 24)
+    assert tensors["h.0.attn.c_attn.weight"].shape == (16, 49)
     differing = [
         name
         for name in clean
@@ -117,6 +118,48 @@ def test_stub_corrupts_exactly_one_shape(tmp_path: Path) -> None:
 
 def test_demo_map_has_148_entries() -> None:
     assert len(make_pretrained_to_local(_demo_config().num_layers)) == 148
+
+
+def test_stub_corrupt_shape_differs_for_unit_dimensions(tmp_path: Path) -> None:
+    config = GPTConfig(
+        vocab_size=8,
+        context_length=4,
+        d_model=1,
+        num_heads=1,
+        num_layers=1,
+        mlp_expansion=1,
+        dropout=0.0,
+    )
+    path = tmp_path / "unit.safetensors"
+    make_stub_safetensors(
+        path,
+        config,
+        seed=5,
+        corrupt_name="h.0.attn.c_proj.weight",
+    )
+    tensors = load_file(str(path))
+    assert tensors["h.0.attn.c_proj.weight"].shape == (1, 2)
+
+
+def test_stub_inspection_rejects_different_seed_or_config(
+    tmp_path: Path,
+) -> None:
+    config = _tiny_config()
+    path = tmp_path / "stub.safetensors"
+    make_stub_safetensors(path, config, seed=5)
+    with pytest.raises(ValueError, match="regenerate"):
+        main_module._inspect_stub(path, config, 6)
+    changed = GPTConfig(
+        vocab_size=config.vocab_size + 1,
+        context_length=config.context_length,
+        d_model=config.d_model,
+        num_heads=config.num_heads,
+        num_layers=config.num_layers,
+        mlp_expansion=config.mlp_expansion,
+        dropout=config.dropout,
+    )
+    with pytest.raises(ValueError, match="regenerate"):
+        main_module._inspect_stub(path, changed, 5)
 
 
 def test_stub_rejects_invalid_arguments(tmp_path: Path) -> None:

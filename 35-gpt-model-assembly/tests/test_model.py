@@ -8,7 +8,7 @@ import pytest
 import torch
 from torch import nn
 
-from main import GPTConfig, GPTModel, TransformerBlock, count_parameters
+from main import GPTConfig, GPTModel, TransformerBlock, count_parameters, generate
 
 
 def _tiny_config() -> GPTConfig:
@@ -47,6 +47,27 @@ def test_parameter_count_matches_reference() -> None:
     with torch.device("meta"):
         model = GPTModel(GPTConfig())
     assert count_parameters(model) == 124_439_808
+
+
+def test_model_and_generate_reject_invalid_token_ids_and_empty_inputs() -> None:
+    config = _tiny_config()
+    model = GPTModel(config, seed=0)
+    for bad in (
+        torch.tensor([[-1]], dtype=torch.long),
+        torch.tensor([[config.vocab_size]], dtype=torch.long),
+        torch.empty((0, 1), dtype=torch.long),
+        torch.empty((1, 0), dtype=torch.long),
+    ):
+        with pytest.raises(ValueError):
+            model(bad)
+    with pytest.raises(ValueError):
+        generate(model, torch.tensor([[-1]], dtype=torch.long), max_new_tokens=1)
+    with pytest.raises(ValueError):
+        generate(
+            model,
+            torch.empty((1, 0), dtype=torch.long),
+            max_new_tokens=1,
+        )
 
 
 def test_parameter_formula_and_tying_delta() -> None:

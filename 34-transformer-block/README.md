@@ -53,7 +53,7 @@ The causal mask is a boolean `L x L` buffer registered with `persistent=False`. 
 `FeedForward` is a two-layer position-wise network:
 
 ```text
-D -> 4D -> GELU -> dropout -> D
+D -> 4D -> GELU -> D -> dropout
 ```
 
 The dropout is after the second linear, before the residual add. No tokens interact inside this sublayer.

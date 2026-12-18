@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
 
+import main as main_module
 from main import (
     BYTE_VOCAB_SIZE,
     PAD_ID,
@@ -488,6 +490,65 @@ def test_pretrain_quick_changes_body_and_returns_history() -> None:
             after_training, body.parameters(), strict=True
         )
     )
+
+
+def test_none_seed_rejected_in_public_helpers() -> None:
+    body = LMBody(_tiny_config(), seed=0)
+    tokenizer = ByteTokenizer()
+    with pytest.raises(TypeError, match="seed"):
+        make_sms_fixture(seed=cast(Any, None))
+    fixture = make_sms_fixture(32)
+    with pytest.raises(TypeError, match="seed"):
+        stratified_split(
+            fixture.messages, fixture.labels, seed=cast(Any, None)
+        )
+    with pytest.raises(TypeError, match="seed"):
+        pretrain_quick(
+            body,
+            tokenizer,
+            ("one", "two"),
+            seed=cast(Any, None),
+        )
+
+
+def test_pretrain_quick_weights_loss_by_valid_target_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(0)
+    config = _tiny_config(context_length=24)
+    body = LMBody(config, seed=0)
+    tokenizer = ByteTokenizer()
+    texts = ("aa", "bcd", "x" * 20, "y" * 20)
+    ids, _ = tokenizer.pad_batch(texts, config.context_length)
+    order = torch.randperm(4, generator=torch.Generator().manual_seed(5))
+    counts: list[int] = []
+    for start in range(0, 4, 2):
+        batch = ids[order[start : start + 2]]
+        counts.append(int((batch[:, 1:] != PAD_ID).sum().item()))
+
+    calls = 0
+
+    def fake_cross_entropy(
+        logits: Tensor, targets: Tensor, *, ignore_index: int
+    ) -> Tensor:
+        nonlocal calls
+        calls += 1
+        return logits.sum() * 0.0 + float(calls)
+
+    monkeypatch.setattr(F, "cross_entropy", fake_cross_entropy)
+    losses = pretrain_quick(
+        body,
+        tokenizer,
+        texts,
+        epochs=1,
+        batch_size=2,
+        learning_rate=1e-2,
+        seed=5,
+    )
+    expected = (
+        1.0 * counts[0] + 2.0 * counts[1]
+    ) / (counts[0] + counts[1])
+    assert losses[0] == pytest.approx(expected)
 
 
 def test_cli_demo_runs_both_regimes(

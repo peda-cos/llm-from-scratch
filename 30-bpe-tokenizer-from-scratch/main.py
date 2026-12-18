@@ -178,16 +178,28 @@ class BPETokenizer:
         payload = cast(dict[str, object], raw)
         if payload.get("format") != "bpe-tokenizer":
             raise ValueError("invalid model file: unexpected format")
-        if payload.get("version") != 1:
+        version = payload.get("version")
+        if type(version) is not int or version != 1:
             raise ValueError("invalid model file: unsupported version")
-        if payload.get("byte_vocab_size") != BYTE_VOCAB_SIZE:
+        byte_vocab_size = payload.get("byte_vocab_size")
+        if type(byte_vocab_size) is not int or byte_vocab_size != BYTE_VOCAB_SIZE:
             raise ValueError("invalid model file: byte_vocab_size must be 256")
-        if payload.get("specials") != SPECIAL_IDS:
+        specials = payload.get("specials")
+        if (
+            not isinstance(specials, dict)
+            or set(specials) != set(SPECIAL_IDS)
+            or any(
+                type(specials[token]) is not int
+                or specials[token] != token_id
+                for token, token_id in SPECIAL_IDS.items()
+            )
+        ):
             raise ValueError("invalid model file: specials do not match reserved tokens")
         merges_raw = payload.get("merges")
         if not isinstance(merges_raw, list):
             raise ValueError("invalid model file: merges must be a list")
-        if payload.get("vocab_size") != BASE_VOCAB_SIZE + len(merges_raw):
+        vocab_size = payload.get("vocab_size")
+        if type(vocab_size) is not int or vocab_size != BASE_VOCAB_SIZE + len(merges_raw):
             raise ValueError("invalid model file: vocab_size does not match merges")
 
         tokenizer = cls()
@@ -299,6 +311,8 @@ def _run_demo(args: argparse.Namespace) -> None:
         print(f"ids ({len(ids)}): {ids}")
         print(f"decoded: {decoded}")
         print(f"round-trip: {'ok' if decoded == HELD_OUT_TEXT else 'FAILED'}")
+        if decoded != HELD_OUT_TEXT:
+            raise ValueError("round-trip failed")
         if ids:
             print(f"chars/token: {len(HELD_OUT_TEXT) / len(ids):.3f}")
         else:

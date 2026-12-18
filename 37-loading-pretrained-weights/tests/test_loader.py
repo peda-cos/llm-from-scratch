@@ -103,7 +103,7 @@ def test_shape_mismatch_aborts_before_any_assignment(tmp_path: Path) -> None:
     mismatch = report.shape_mismatch[0]
     assert mismatch.source == "h.0.attn.c_attn.weight"
     assert mismatch.target == "blocks.0.attn.qkv.weight"
-    assert mismatch.source_shape == (16, 24)
+    assert mismatch.source_shape == (16, 49)
     assert mismatch.expected_source_shape == (16, 48)
     assert mismatch.target_shape == (48, 16)
     assert "checkpoint validation failed:" in str(captured.value)
@@ -166,6 +166,61 @@ def test_prefix_and_attention_mask_buffers_are_ignored(tmp_path: Path) -> None:
     ]
     assert len(report.loaded) == 28
     assert all(entry.source.startswith("transformer.") for entry in report.loaded)
+
+
+def test_loader_rejects_bad_masks_head_and_duplicate_sources(
+    tmp_path: Path,
+) -> None:
+    config = _tiny_config()
+    base = _stub(tmp_path)
+    tensors = load_file(str(base))
+
+    for name, bad_tensors in (
+        (
+            "bad-index-mask",
+            {
+                **tensors,
+                "h.99.attn.bias": torch.zeros((1, 1, 16, 16)),
+            },
+        ),
+        (
+            "bad-shape-mask",
+            {
+                **tensors,
+                "h.0.attn.bias": torch.zeros((1, 1, 15, 15)),
+            },
+        ),
+        (
+            "mismatched-head",
+            {
+                **tensors,
+                "lm_head.weight": tensors["wte.weight"].clone() + 1.0,
+            },
+        ),
+        (
+            "wrong-head-shape",
+            {
+                **tensors,
+                "lm_head.weight": torch.zeros((config.vocab_size, config.d_model + 1)),
+            },
+        ),
+        (
+            "duplicate-wte",
+            {
+                **tensors,
+                "transformer.wte.weight": tensors["wte.weight"].clone(),
+            },
+        ),
+    ):
+        path = tmp_path / f"{name}.safetensors"
+        save_file(bad_tensors, str(path), metadata={"format": "pt"})
+        model = GPTModel(config, seed=23)
+        before = _snapshot(model)
+        with pytest.raises(CheckpointLoadError) as captured:
+            load_safetensors(model, path)
+        assert not captured.value.report.ok
+        assert captured.value.report.unexpected
+        _assert_unchanged(model, before)
 
 
 def test_unsupported_configs_and_missing_file(tmp_path: Path) -> None:

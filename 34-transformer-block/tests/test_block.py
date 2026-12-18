@@ -6,7 +6,13 @@ import pytest
 import torch
 from torch import Tensor, nn
 
-from main import TransformerBlock, parameter_count
+from main import (
+    FeedForward,
+    MultiHeadAttention,
+    TransformerBlock,
+    _DiagnosticStack,
+    parameter_count,
+)
 
 
 def _randn(
@@ -17,6 +23,18 @@ def _randn(
 ) -> Tensor:
     generator = torch.Generator().manual_seed(seed)
     return torch.randn(shape, generator=generator, dtype=dtype)
+
+
+def test_seeded_constructors_preserve_global_rng() -> None:
+    torch.manual_seed(17)
+    before = torch.get_rng_state()
+    FeedForward(8, seed=3)
+    MultiHeadAttention(8, 2, 4, seed=3)
+    _DiagnosticStack(8, 2, 2, 4, 11, pre_ln=True, seed=3)
+    assert torch.equal(torch.get_rng_state(), before)
+
+    FeedForward(8)
+    assert not torch.equal(torch.get_rng_state(), before)
 
 
 def test_pre_and_post_ln_shapes_and_equal_parameter_counts() -> None:

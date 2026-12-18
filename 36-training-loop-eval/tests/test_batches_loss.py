@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from main import calc_loss_batch, make_batches
+from main import GPTConfig, GPTModel, calc_loss_batch, make_batches
 
 
 def test_make_batches_shifts_targets_by_one() -> None:
@@ -39,6 +39,25 @@ def test_make_batches_is_deterministic_and_drops_partial_tail() -> None:
         torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
         for a, b in zip(batches, again, strict=True)
     )
+
+
+def test_calc_loss_rejects_out_of_vocab_inputs_and_targets() -> None:
+    config = GPTConfig(
+        vocab_size=8,
+        context_length=4,
+        d_model=8,
+        num_heads=2,
+        num_layers=1,
+        mlp_expansion=2,
+        dropout=0.0,
+    )
+    model = GPTModel(config, seed=3)
+    inputs = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    targets = torch.tensor([[2, 3, 4]], dtype=torch.long)
+    with pytest.raises(ValueError):
+        calc_loss_batch(model, torch.tensor([[1, -1, 3]]), targets)
+    with pytest.raises(ValueError):
+        calc_loss_batch(model, inputs, torch.tensor([[2, 3, 8]]))
 
 
 def test_make_batches_uses_minimum_window_at_boundary() -> None:

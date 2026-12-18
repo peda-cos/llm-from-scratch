@@ -14,6 +14,7 @@ calls, and no GPU. The demo, the tests, and the benchmark all run offline.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import json
@@ -21,6 +22,7 @@ import operator
 import os
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -311,16 +313,40 @@ def load_shard_index(path: Path) -> ShardIndex:
         raise IndexFormatError(f"{index_path}: {exc}") from exc
 
 
+def _fsync_directory(path: Path) -> None:
+    unsupported = {errno.EINVAL, errno.ENOTSUP}
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        if exc.errno in unsupported:
+            return
+        raise
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in unsupported:
+                raise
+    finally:
+        os.close(fd)
+
+
 def write_shard_index(path: Path, index: ShardIndex) -> None:
     index_path = Path(path)
     payload = json.dumps(index.to_dict(), indent=2, sort_keys=True) + "\n"
-    temporary = index_path.with_name(index_path.name + ".tmp")
+    fd, temporary_name = tempfile.mkstemp(
+        dir=index_path.parent,
+        prefix=f".{index_path.name}.",
+        suffix=".tmp",
+    )
+    temporary = Path(temporary_name)
     try:
-        with temporary.open("w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, index_path)
+        _fsync_directory(index_path.parent)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
@@ -475,13 +501,19 @@ class HDF5ShardWriter:
 def read_jsonl_documents(path: Path) -> Iterator[CorpusDocument]:
     source = Path(path)
     try:
-        handle = source.open("r", encoding="utf-8")
+        handle = source.open("rb")
     except OSError as exc:
         raise DocumentFormatError(f"{source}: cannot read JSONL: {exc}") from exc
     with handle:
-        for line_number, line in enumerate(handle, start=1):
-            if not line.strip():
+        for line_number, raw_line in enumerate(handle, start=1):
+            if not raw_line.strip():
                 continue
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise DocumentFormatError(
+                    f"{source}:{line_number}: not valid UTF-8"
+                ) from exc
             try:
                 payload = json.loads(line)
             except json.JSONDecodeError as exc:
@@ -494,9 +526,11 @@ def read_jsonl_documents(path: Path) -> Iterator[CorpusDocument]:
                 )
             document_id = payload.get("id")
             text = payload.get("text")
-            if not isinstance(document_id, str):
+            if document_id is None:
+                document_id = f"{source.stem}:{line_number:06d}"
+            elif not isinstance(document_id, str) or not document_id:
                 raise DocumentFormatError(
-                    f"{source}:{line_number}: field 'id' must be a string"
+                    f"{source}:{line_number}: field 'id' must be a non-empty string"
                 )
             if not isinstance(text, str):
                 raise DocumentFormatError(
@@ -559,11 +593,29 @@ class ShardedTokenizationPipeline:
                         raise TypeError(
                             "input shards must yield CorpusDocument instances"
                         )
-                    writer.append(self._tokenizer.encode(document.text))
+                    encoded = self._tokenizer.encode(document.text)
+                    if isinstance(encoded, (str, bytes)) or not isinstance(
+                        encoded, Sequence
+                    ):
+                        raise TokenValueError(
+                            f"{shard_id}/{document.document_id}: encode must return a sequence of ints"
+                        )
+                    for token in encoded:
+                        if (
+                            isinstance(token, bool)
+                            or not isinstance(token, int)
+                            or not 0 <= token < self._tokenizer.vocab_size
+                            or token == boundary
+                        ):
+                            raise TokenValueError(
+                                f"{shard_id}/{document.document_id}: invalid token id {token!r}"
+                            )
+                    writer.append(encoded)
                     writer.append([boundary])
                     document_count += 1
                 stats = writer.close()
                 os.replace(partial_path, final_path)
+                _fsync_directory(self._output_dir)
             except BaseException:
                 if writer is not None:
                     try:
@@ -601,10 +653,17 @@ def _validate_tokens_dataset(
 ) -> int:
     if dataset is None:
         raise ShardFormatError(f"{record.shard_id}: dataset is missing")
-    dtype = dataset.dtype
-    if dtype.kind != "u" or dtype.itemsize != 4:
+    if not isinstance(dataset, h5py.Dataset):
         raise ShardFormatError(
-            f"{record.shard_id}: tokens must be uint32, got {dtype}"
+            f"{record.shard_id}: {DATASET_NAME!r} must be an HDF5 dataset"
+        )
+    if dataset.ndim != 1:
+        raise ShardFormatError(
+            f"{record.shard_id}: tokens dataset must be one-dimensional"
+        )
+    if dataset.dtype != TOKENS_DTYPE:
+        raise ShardFormatError(
+            f"{record.shard_id}: tokens must be {TOKENS_DTYPE}, got {dataset.dtype}"
         )
     chunks = dataset.chunks
     if chunks is None or tuple(chunks) != (chunk_size,):
@@ -613,11 +672,18 @@ def _validate_tokens_dataset(
         )
     shape = int(dataset.shape[0])
     try:
-        token_count = int(dataset.attrs["token_count"])
-    except (KeyError, TypeError, ValueError) as exc:
+        raw_count = dataset.attrs["token_count"]
+    except KeyError as exc:
         raise ShardFormatError(
-            f"{record.shard_id}: token_count attribute is missing or invalid"
+            f"{record.shard_id}: token_count attribute is missing"
         ) from exc
+    if isinstance(raw_count, (bool, np.bool_)) or not isinstance(
+        raw_count, (int, np.integer)
+    ):
+        raise ShardFormatError(
+            f"{record.shard_id}: token_count attribute must be an integer"
+        )
+    token_count = int(raw_count)
     if token_count < 0 or token_count > shape:
         raise ShardFormatError(
             f"{record.shard_id}: token_count {token_count} is outside dataset "
@@ -1281,12 +1347,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if not arguments:
-        return run_demo(Path("outputs/demo"))
-
     parser = _build_parser()
-    args = parser.parse_args(arguments)
+    args = parser.parse_args(arguments) if arguments else None
     try:
+        if args is None:
+            return run_demo(Path("outputs/demo"))
         if args.command == "demo":
             return run_demo(
                 Path(args.workdir),

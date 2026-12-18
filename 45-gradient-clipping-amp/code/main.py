@@ -359,8 +359,20 @@ class AmpTrainState:
             raise TypeError("device must be a torch.device")
         if self.device.type not in {"cpu", "cuda"}:
             raise ValueError("device must be CPU or CUDA")
-        if self.device.type == "cuda" and not torch.cuda.is_available():
-            raise ValueError("CUDA was requested but is not available")
+        if self.device.type == "cuda":
+            if not torch.cuda.is_available():
+                raise ValueError("CUDA was requested but is not available")
+            resolved_device = _normalize_device(self.device)
+            if (
+                resolved_device.index is None
+                or resolved_device.index >= torch.cuda.device_count()
+            ):
+                raise ValueError(
+                    f"CUDA device index {resolved_device.index} is out of range"
+                )
+            self.device = resolved_device
+        else:
+            self.device = torch.device("cpu")
         if self.autocast_dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(
                 "autocast_dtype must be torch.float16 or torch.bfloat16"
@@ -387,7 +399,7 @@ class AmpTrainState:
             )
         )
         for parameter in self.model.parameters():
-            if parameter.device.type != self.device.type:
+            if parameter.device != self.device:
                 raise ValueError(
                     "all model parameters must be on the autocast device"
                 )
@@ -632,13 +644,21 @@ def _write_config_snapshot(
     seed: int,
     device: torch.device,
     autocast_dtype: torch.dtype,
+    inject_inf_step: int | None,
+    skip_rate_window: int,
+    skip_rate_threshold: float,
+    skip_rate_fail_after: int,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = config.to_dict()
-    payload["device"] = device.type
+    payload["inject_inf_step"] = inject_inf_step
+    payload["device"] = str(device)
     payload["effective_autocast_dtype"] = _dtype_name(autocast_dtype)
     payload["effective_steps"] = steps
     payload["effective_seed"] = seed
+    payload["skip_rate_window"] = skip_rate_window
+    payload["skip_rate_threshold"] = skip_rate_threshold
+    payload["skip_rate_fail_after"] = skip_rate_fail_after
     path.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -739,6 +759,10 @@ def run_demo(
         seed=seed_value,
         device=device_value,
         autocast_dtype=dtype_value,
+        inject_inf_step=state.inject_inf_step,
+        skip_rate_window=monitor.window,
+        skip_rate_threshold=monitor.threshold,
+        skip_rate_fail_after=monitor.fail_after,
     )
 
     logs: list[StepLog | SkipLog] = []
@@ -911,6 +935,8 @@ def _normalize_device(device: torch.device) -> torch.device:
 
     if device.type == "cpu":
         return torch.device("cpu")
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
     return device
 
 

@@ -102,8 +102,13 @@ class MultiHeadSelfAttention(nn.Module):
             )
         self.d_head = self.d_model // self.n_heads
 
-        self.qkv_projection = nn.Linear(self.d_model, 3 * self.d_model)
-        self.output_projection = nn.Linear(self.d_model, self.d_model)
+        if seed is None:
+            self.qkv_projection = nn.Linear(self.d_model, 3 * self.d_model)
+            self.output_projection = nn.Linear(self.d_model, self.d_model)
+        else:
+            with torch.random.fork_rng():
+                self.qkv_projection = nn.Linear(self.d_model, 3 * self.d_model)
+                self.output_projection = nn.Linear(self.d_model, self.d_model)
 
         generator: torch.Generator | None = None
         if seed is not None:
@@ -221,15 +226,27 @@ class _ToyLanguageModel(nn.Module):
             raise TypeError("seed must be an int or None")
         self.max_context_length = max_context_length
 
-        self.token_embedding = nn.Embedding(vocab_size, d_model)
-        self.position_embedding = nn.Embedding(max_context_length, d_model)
-        self.attention = MultiHeadSelfAttention(
-            d_model,
-            n_heads,
-            max_context_length,
-            seed=None if seed is None else seed + 1,
-        )
-        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        if seed is None:
+            self.token_embedding = nn.Embedding(vocab_size, d_model)
+            self.position_embedding = nn.Embedding(max_context_length, d_model)
+            self.attention = MultiHeadSelfAttention(
+                d_model,
+                n_heads,
+                max_context_length,
+                seed=None,
+            )
+            self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        else:
+            with torch.random.fork_rng():
+                self.token_embedding = nn.Embedding(vocab_size, d_model)
+                self.position_embedding = nn.Embedding(max_context_length, d_model)
+                self.attention = MultiHeadSelfAttention(
+                    d_model,
+                    n_heads,
+                    max_context_length,
+                    seed=seed + 1,
+                )
+                self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
 
         generator: torch.Generator | None = None
         if seed is not None:

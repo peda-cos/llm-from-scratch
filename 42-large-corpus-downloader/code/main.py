@@ -16,6 +16,7 @@ server, and the tests never contact an external host.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import http.client
@@ -132,14 +133,19 @@ def _sha256_prefix(path: Path, length: int) -> tuple[str, Any]:
 
 
 def _fsync_dir(path: Path) -> None:
+    unsupported = {errno.EINVAL, errno.ENOTSUP}
     try:
         fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
+    except OSError as exc:
+        if exc.errno in unsupported:
+            return
+        raise
     try:
-        os.fsync(fd)
-    except OSError:
-        pass
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in unsupported:
+                raise
     finally:
         os.close(fd)
 
@@ -447,6 +453,7 @@ class StreamingDownloader:
 
         state = self._load_verified(plan, resume_only=resume_only)
         resumed_from_bytes = 0
+        checkpoint: _Checkpoint | None = None
         if state is None:
             if resume_only:
                 raise ResumeUnavailable(f"{plan.shard_id}: no checkpoint found")
@@ -492,6 +499,18 @@ class StreamingDownloader:
                 total = self._parse_unsatisfied_total(exc.headers.get("Content-Range"))
                 exc.close()
                 if total is not None and total == offset:
+                    if (
+                        checkpoint is not None
+                        and checkpoint.expected_size is not None
+                        and checkpoint.expected_size != total
+                    ):
+                        raise _RestartRequired(
+                            f"{plan.shard_id}: checkpoint size changed at 416"
+                        )
+                    if not self._validators_match(exc.headers, etag, last_modified):
+                        raise _RestartRequired(
+                            f"{plan.shard_id}: representation validator changed or missing at 416"
+                        )
                     return self._finalize(
                         plan,
                         offset=offset,
@@ -552,15 +571,12 @@ class StreamingDownloader:
                     expected_size = total
                 response_etag = self._header(response.headers, "ETag")
                 response_last_modified = self._header(response.headers, "Last-Modified")
-                if etag is not None and response_etag is not None and etag != response_etag:
-                    raise _RestartRequired(f"{plan.shard_id}: ETag changed")
-                if (
-                    etag is None
-                    and last_modified is not None
-                    and response_last_modified is not None
-                    and last_modified != response_last_modified
+                if not self._validators_match(
+                    response.headers, etag, last_modified
                 ):
-                    raise _RestartRequired(f"{plan.shard_id}: Last-Modified changed")
+                    raise _RestartRequired(
+                        f"{plan.shard_id}: representation validator changed or missing"
+                    )
                 etag = response_etag
                 last_modified = response_last_modified
             elif status == 200:
@@ -576,9 +592,8 @@ class StreamingDownloader:
                     self._discard_partial(plan)
                     offset = 0
                     hasher = hashlib.sha256()
-                if plan.expected_size is not None:
-                    expected_size = plan.expected_size
-                elif content_length is not None:
+                expected_size = plan.expected_size
+                if expected_size is None and content_length is not None:
                     expected_size = content_length
                 etag = response_etag
                 last_modified = response_last_modified
@@ -739,7 +754,7 @@ class StreamingDownloader:
         attempts = data.get("attempts")
         if not isinstance(shard_id, str) or shard_id != plan.shard_id:
             raise ValueError("checkpoint shard id mismatch")
-        if not isinstance(url, str) or url != plan.url:
+        if not isinstance(url, str) or url != _public_url(plan.url):
             raise ValueError("checkpoint URL mismatch")
         if isinstance(verified_bytes, bool) or not isinstance(verified_bytes, int) or verified_bytes < 0:
             raise ValueError("invalid verified_bytes")
@@ -792,7 +807,7 @@ class StreamingDownloader:
         payload = {
             "version": SCHEMA_VERSION,
             "shard_id": plan.shard_id,
-            "url": plan.url,
+            "url": _public_url(plan.url),
             "verified_bytes": verified_bytes,
             "expected_size": expected_size,
             "sha256_prefix": sha256_prefix,
@@ -864,6 +879,19 @@ class StreamingDownloader:
             bytes_downloaded=bytes_downloaded,
             reused=False,
         )
+
+    @classmethod
+    def _validators_match(
+        cls,
+        headers: Message,
+        etag: str | None,
+        last_modified: str | None,
+    ) -> bool:
+        if etag is not None:
+            return cls._header(headers, "ETag") == etag
+        if last_modified is not None:
+            return cls._header(headers, "Last-Modified") == last_modified
+        return True
 
     @staticmethod
     def _header(headers: Message, name: str) -> str | None:
@@ -1229,6 +1257,15 @@ class Dedup:
                 estimated_jaccard=1.0,
             )
 
+        if not self.hasher.tokens(document.text):
+            self._exact[document.sha256] = (document.shard_id, document.doc_id)
+            return DedupVerdict(
+                verdict="keep",
+                matched_shard_id=None,
+                matched_doc_id=None,
+                estimated_jaccard=None,
+            )
+
         signature = self.hasher.signature(document.text)
         best: LSHCandidate | None = None
         best_similarity = -1.0
@@ -1406,7 +1443,7 @@ def verify_manifest(
         lock_text = lock_path.read_text(encoding="utf-8").strip()
     except OSError as exc:
         raise ManifestError(f"cannot read manifest lock: {lock_path}") from exc
-    parts = lock_text.split()
+    parts = lock_text.split(maxsplit=1)
     if len(parts) != 2 or _SHA256_RE.fullmatch(parts[0]) is None:
         raise ManifestError("malformed manifest lock")
     if parts[1] != manifest_path.name:
@@ -1660,6 +1697,43 @@ class CorpusPipeline:
         if self.resume_only:
             for plan in plans:
                 self.downloader.preflight(plan)
+        if downloads is not None:
+            for plan in plans:
+                if plan.shard_id not in downloads:
+                    continue
+                result = downloads[plan.shard_id]
+                if result.shard_id != plan.shard_id:
+                    raise PlanError(
+                        f"download result shard id mismatch for {plan.shard_id}"
+                    )
+                if result.path.resolve() != plan.cache_path.resolve():
+                    raise PlanError(
+                        f"download result path mismatch for {plan.shard_id}"
+                    )
+                if not plan.cache_path.is_file():
+                    raise DownloadError(
+                        f"{plan.shard_id}: supplied cache file is missing"
+                    )
+                cache_size = plan.cache_path.stat().st_size
+                cache_digest = _sha256_file(plan.cache_path)
+                if (
+                    cache_size != result.compressed_bytes
+                    or not isinstance(result.sha256, str)
+                    or not hmac.compare_digest(cache_digest, result.sha256)
+                ):
+                    raise DownloadError(
+                        f"{plan.shard_id}: supplied download result does not match cache"
+                    )
+                if plan.expected_size is not None and cache_size != plan.expected_size:
+                    raise ChecksumMismatch(
+                        f"{plan.shard_id}: cache size {cache_size} != expected {plan.expected_size}"
+                    )
+                if plan.expected_sha256 is not None and not hmac.compare_digest(
+                    cache_digest, plan.expected_sha256
+                ):
+                    raise ChecksumMismatch(
+                        f"{plan.shard_id}: cache sha256 does not match expected"
+                    )
 
         dedup = Dedup(self.config)
         writer = ManifestWriter(self.config)
@@ -1667,12 +1741,6 @@ class CorpusPipeline:
         for plan in plans:
             if downloads is not None and plan.shard_id in downloads:
                 result = downloads[plan.shard_id]
-                if result.shard_id != plan.shard_id:
-                    raise PlanError(f"download result shard id mismatch for {plan.shard_id}")
-                if result.path.resolve() != plan.cache_path.resolve():
-                    raise PlanError(f"download result path mismatch for {plan.shard_id}")
-                if not plan.cache_path.is_file():
-                    raise DownloadError(f"{plan.shard_id}: supplied cache file is missing")
             else:
                 result = self.downloader.download(plan, resume_only=self.resume_only)
 
@@ -1891,7 +1959,10 @@ def run_demo(workdir: Path = Path("outputs/demo"), *, shingle_width: int = DEFAU
     corpus_dir = workdir / "corpus"
     manifest_path = workdir / "manifest.json"
     for directory in (remote_dir, cache_dir, corpus_dir):
-        shutil.rmtree(directory, ignore_errors=True)
+        try:
+            shutil.rmtree(directory)
+        except FileNotFoundError:
+            pass
     manifest_path.unlink(missing_ok=True)
     manifest_path.with_suffix(".lock").unlink(missing_ok=True)
     workdir.mkdir(parents=True, exist_ok=True)

@@ -8,6 +8,7 @@ import torch
 from torch import Tensor, nn
 from torch.amp import GradScaler
 
+import main as main_module
 from main import AmpTrainState, SkipLog, StepLog
 from support import tiny_inputs, tiny_state
 
@@ -203,3 +204,38 @@ def test_state_rejects_wrong_optimizer_scaler_and_dtype() -> None:
         state.step(inputs, targets.reshape(1, 4))
     with pytest.raises(ValueError, match="torch.long"):
         state.step(inputs, targets.float())
+
+
+def test_cuda_device_normalization_and_parameter_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    assert main_module._normalize_device(torch.device("cuda")) == torch.device(
+        "cuda:0"
+    )
+
+    model = nn.Linear(3, 2)
+    with pytest.raises(ValueError, match="autocast device"):
+        AmpTrainState(
+            model=model,
+            optimizer=torch.optim.AdamW(model.parameters(), lr=0.1),
+            scaler=GradScaler("cpu"),
+            device=torch.device("cuda"),
+            autocast_dtype=torch.float16,
+            max_grad_norm=0.5,
+            lr=0.1,
+            backoff_factor=0.5,
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        AmpTrainState(
+            model=model,
+            optimizer=torch.optim.AdamW(model.parameters(), lr=0.1),
+            scaler=GradScaler("cpu"),
+            device=torch.device("cuda", 2),
+            autocast_dtype=torch.float16,
+            max_grad_norm=0.5,
+            lr=0.1,
+            backoff_factor=0.5,
+        )

@@ -70,7 +70,13 @@ class TokenEmbedding(nn.Module):
         self.vocab_size = _require_positive_int("vocab_size", vocab_size)
         self.dim = _require_positive_int("dim", dim)
         init_std = _require_positive_float("init_std", init_std)
-        self.embedding = nn.Embedding(self.vocab_size, self.dim)
+        if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+            raise TypeError("seed must be an int or None")
+        if seed is None:
+            self.embedding = nn.Embedding(self.vocab_size, self.dim)
+        else:
+            with torch.random.fork_rng():
+                self.embedding = nn.Embedding(self.vocab_size, self.dim)
         _init_normal(self.embedding.weight, init_std, seed)
 
     def forward(self, token_ids: Tensor) -> Tensor:
@@ -105,7 +111,13 @@ class LearnedPositionalEmbedding(nn.Module):
         )
         self.dim = _require_positive_int("dim", dim)
         init_std = _require_positive_float("init_std", init_std)
-        self.embedding = nn.Embedding(self.max_context_length, self.dim)
+        if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+            raise TypeError("seed must be an int or None")
+        if seed is None:
+            self.embedding = nn.Embedding(self.max_context_length, self.dim)
+        else:
+            with torch.random.fork_rng():
+                self.embedding = nn.Embedding(self.max_context_length, self.dim)
         _init_normal(self.embedding.weight, init_std, seed)
 
     def forward(self, seq_len: int) -> Tensor:

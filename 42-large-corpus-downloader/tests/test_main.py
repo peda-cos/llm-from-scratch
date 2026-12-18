@@ -1,21 +1,28 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
+
+import main as main_module
 
 import pytest
 import zstandard
 
 from main import (
     DEFAULT_MAX_LINE_BYTES,
+    ChecksumMismatch,
     CorpusDocument,
     CorpusPipeline,
     Dedup,
     DedupConfig,
     DocumentFormatError,
+    DownloadError,
+    DownloadResult,
     LSHCandidate,
     LSHIndex,
     ManifestError,
@@ -520,3 +527,98 @@ def test_cli_demo_fetch_and_verify(tmp_path: Path) -> None:
     assert verify_manifest(fetch_dir / "manifest.json")
 
     assert main(["fetch", "--workdir", str(tmp_path / "bad"), "--url", "ftp://invalid/x.zst"]) == 2
+
+
+def test_manifest_path_with_spaces_round_trips(tmp_path: Path) -> None:
+    remote = tmp_path / "remote"
+    urls, sizes, hashes = build_demo_corpus(remote)
+    workdir = tmp_path / "run"
+    manifest = workdir / "my manifest.json"
+    pipeline = CorpusPipeline(workdir=workdir, manifest_path=manifest)
+    result = pipeline.process(urls, expected_sizes=sizes, expected_sha256=hashes)
+    assert manifest.is_file()
+    assert verify_manifest(manifest) == result.manifest
+
+
+def test_empty_token_documents_are_not_near_duplicates() -> None:
+    dedup = Dedup(DedupConfig())
+    raw = json.dumps(
+        {"id": "a", "text": "..."}, ensure_ascii=False, sort_keys=True
+    ).encode("utf-8")
+    first = _doc("s", 0, "...", doc_id="a", raw=raw)
+    second = _doc("s", 1, "!!!", doc_id="b")
+    third = _doc("s", 2, "...", doc_id="c", raw=raw)
+    assert dedup.classify(first).verdict == "keep"
+    assert dedup.classify(second).verdict == "keep"
+    assert dedup.classify(third).verdict == "near_duplicate"
+
+
+def test_supplied_stale_download_result_rejected_before_manifest(
+    tmp_path: Path,
+) -> None:
+    remote = tmp_path / "remote"
+    urls, sizes, hashes = build_demo_corpus(remote)
+    workdir = tmp_path / "run"
+    pipeline = CorpusPipeline(workdir=workdir)
+    plans = ShardPlanner(pipeline.cache_dir, pipeline.corpus_dir).plan(
+        urls, expected_sizes=sizes, expected_sha256=hashes
+    )
+    plan = plans[0]
+    plan.cache_path.parent.mkdir(parents=True, exist_ok=True)
+    plan.cache_path.write_bytes(b"corrupt")
+    stale = DownloadResult(
+        shard_id=plan.shard_id,
+        path=plan.cache_path,
+        compressed_bytes=1,
+        sha256="0" * 64,
+        attempts=0,
+        bytes_downloaded=0,
+        resumed_from_bytes=0,
+        reused=False,
+    )
+    with pytest.raises(DownloadError):
+        pipeline.process(
+            urls,
+            expected_sizes=sizes,
+            expected_sha256=hashes,
+            downloads={plan.shard_id: stale},
+        )
+    assert not pipeline.manifest_path.exists()
+
+    good_result = DownloadResult(
+        shard_id=plan.shard_id,
+        path=plan.cache_path,
+        compressed_bytes=7,
+        sha256=hashlib.sha256(b"corrupt").hexdigest(),
+        attempts=0,
+        bytes_downloaded=0,
+        resumed_from_bytes=0,
+        reused=False,
+    )
+    with pytest.raises(ChecksumMismatch):
+        pipeline.process(
+            urls,
+            expected_sizes=sizes,
+            expected_sha256=hashes,
+            downloads={plan.shard_id: good_result},
+        )
+    assert not pipeline.manifest_path.exists()
+
+
+def test_fsync_directory_propagates_eio_and_ignores_einval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_eio(fd: int) -> None:
+        raise OSError(errno.EIO, "io error")
+
+    monkeypatch.setattr(os, "fsync", fail_eio)
+    with pytest.raises(OSError):
+        main_module._fsync_dir(tmp_path)
+    with pytest.raises(OSError):
+        main_module._atomic_write_bytes(tmp_path / "file.bin", b"data")
+
+    def fail_einval(fd: int) -> None:
+        raise OSError(errno.EINVAL, "invalid")
+
+    monkeypatch.setattr(os, "fsync", fail_einval)
+    main_module._fsync_dir(tmp_path)

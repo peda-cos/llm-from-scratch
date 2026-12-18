@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 from main import (
     BYTE_VOCAB_SIZE,
@@ -603,6 +603,46 @@ def test_tiny_demo_writes_structural_report(tmp_path: Path) -> None:
         "judge",
     }
     assert parsed["evals"]["perplexity"]["num_examples"] == 20
+
+
+def test_perplexity_overflow_and_output_oserror_are_value_errors(
+    tmp_path: Path,
+) -> None:
+    class _HugeLogitModel(nn.Module):
+        def forward(self, input_ids: Tensor) -> Tensor:
+            batch, length = input_ids.shape
+            logits = torch.zeros((batch, length, VOCAB_SIZE))
+            logits[:, :, 0] = 1000.0
+            return logits
+
+    with pytest.raises(ValueError, match="perplexity"):
+        perplexity_eval(
+            _HugeLogitModel(),
+            InstructionTokenizer(),
+            ("ab",),
+        )
+
+    output_dir = tmp_path / "existing-directory"
+    output_dir.mkdir()
+    exit_code = main(
+        [
+            "--lm-steps",
+            "1",
+            "--sft-epochs",
+            "1",
+            "--hidden",
+            "16",
+            "--num-heads",
+            "2",
+            "--num-layers",
+            "1",
+            "--max-new-tokens",
+            "1",
+            "--output",
+            str(output_dir),
+        ]
+    )
+    assert exit_code == 2
 
 
 def test_cli_invalid_config_and_tiny_success(tmp_path: Path) -> None:

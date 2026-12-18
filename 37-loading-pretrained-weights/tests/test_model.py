@@ -130,6 +130,27 @@ def test_generate_rejects_invalid_arguments() -> None:
         generate(model, torch.tensor([1, 2]), max_new_tokens=1)
 
 
+def test_model_rejects_out_of_vocab_and_empty_token_inputs() -> None:
+    config = _tiny_config()
+    model = GPTModel(config, seed=0)
+    for bad in (
+        torch.tensor([[-1]], dtype=torch.long),
+        torch.tensor([[config.vocab_size]], dtype=torch.long),
+        torch.empty((0, 1), dtype=torch.long),
+        torch.empty((1, 0), dtype=torch.long),
+    ):
+        with pytest.raises(ValueError):
+            model(bad)
+    with pytest.raises(ValueError):
+        generate(model, torch.tensor([[-1]], dtype=torch.long), max_new_tokens=1)
+    with pytest.raises(ValueError):
+        generate(
+            model,
+            torch.empty((1, 0), dtype=torch.long),
+            max_new_tokens=1,
+        )
+
+
 def test_sample_next_token_greedy_and_validation() -> None:
     logits = torch.tensor([[0.0, 2.0, 1.0]], dtype=torch.float32)
     assert sample_next_token(logits, greedy=True).tolist() == [[1]]

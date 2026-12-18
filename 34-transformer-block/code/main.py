@@ -148,8 +148,13 @@ class FeedForward(nn.Module):
         seed_value = _require_seed(seed)
         self.hidden_dim = 4 * self.d_model
 
-        self.linear1 = nn.Linear(self.d_model, self.hidden_dim)
-        self.linear2 = nn.Linear(self.hidden_dim, self.d_model)
+        if seed_value is None:
+            self.linear1 = nn.Linear(self.d_model, self.hidden_dim)
+            self.linear2 = nn.Linear(self.hidden_dim, self.d_model)
+        else:
+            with torch.random.fork_rng():
+                self.linear1 = nn.Linear(self.d_model, self.hidden_dim)
+                self.linear2 = nn.Linear(self.hidden_dim, self.d_model)
         self.dropout = nn.Dropout(dropout_probability)
 
         generator: torch.Generator | None = None
@@ -162,7 +167,7 @@ class FeedForward(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         _validate_sequence_input(x, self.d_model)
-        output: Tensor = self.linear2(self.dropout(F.gelu(self.linear1(x))))
+        output: Tensor = self.dropout(self.linear2(F.gelu(self.linear1(x))))
         return output
 
 
@@ -204,8 +209,13 @@ class MultiHeadAttention(nn.Module):
             )
         self.head_dim = self.d_model // self.num_heads
 
-        self.qkv_projection = nn.Linear(self.d_model, 3 * self.d_model)
-        self.output_projection = nn.Linear(self.d_model, self.d_model)
+        if seed_value is None:
+            self.qkv_projection = nn.Linear(self.d_model, 3 * self.d_model)
+            self.output_projection = nn.Linear(self.d_model, self.d_model)
+        else:
+            with torch.random.fork_rng():
+                self.qkv_projection = nn.Linear(self.d_model, 3 * self.d_model)
+                self.output_projection = nn.Linear(self.d_model, self.d_model)
         self.attention_dropout = nn.Dropout(dropout_probability)
 
         generator: torch.Generator | None = None
@@ -379,7 +389,11 @@ class _DiagnosticStack(nn.Module):
         seed_value = _require_seed(seed)
         self.pre_ln = pre_ln
 
-        self.embedding = nn.Embedding(self.vocabulary_size, self.d_model)
+        if seed_value is None:
+            self.embedding = nn.Embedding(self.vocabulary_size, self.d_model)
+        else:
+            with torch.random.fork_rng():
+                self.embedding = nn.Embedding(self.vocabulary_size, self.d_model)
         generator: torch.Generator | None = None
         if seed_value is not None:
             generator = torch.Generator().manual_seed(seed_value)

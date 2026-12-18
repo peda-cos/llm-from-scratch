@@ -120,11 +120,16 @@ class DemoConfig:
 @contextmanager
 def _seeded(seed: int) -> Iterator[None]:
     state = torch.random.get_rng_state()
+    cuda_states = (
+        torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    )
     torch.manual_seed(seed)
     try:
         yield
     finally:
         torch.random.set_rng_state(state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
 
 
 class TinyMLP(nn.Module):
@@ -214,13 +219,22 @@ def init_gloo(
     )
 
 
+def _require_matching_world_size(world_size: int) -> int:
+    if not dist.is_available() or not dist.is_initialized():
+        raise RuntimeError("default process group is not initialized")
+    if world_size < 1:
+        raise ValueError("world_size must be >= 1")
+    if world_size != dist.get_world_size():
+        raise ValueError("world_size does not match the default process group")
+    return world_size
+
+
 def all_reduce_grads_(
     module: nn.Module,
     world_size: int,
     reduce_mode: ReduceMode = "sum",
 ) -> int:
-    if world_size < 1:
-        raise ValueError("world_size must be >= 1")
+    _require_matching_world_size(world_size)
     if reduce_mode not in REDUCE_MODES:
         raise ValueError(f"reduce_mode must be one of {', '.join(REDUCE_MODES)}")
     reduced = 0
@@ -278,8 +292,7 @@ class MinimalDDP(nn.Module):
 
 
 def mean_loss_across_ranks(loss: Tensor, world_size: int) -> float:
-    if world_size < 1:
-        raise ValueError("world_size must be >= 1")
+    _require_matching_world_size(world_size)
     value = loss.detach().reshape(1).clone()
     dist.all_reduce(value, op=dist.ReduceOp.SUM)
     value.div_(world_size)

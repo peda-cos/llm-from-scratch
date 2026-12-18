@@ -88,3 +88,41 @@ def test_restore_rejects_missing_numpy_position() -> None:
 @pytest.mark.skipif(torch.cuda.is_available(), reason="CUDA is available")
 def test_cuda_state_is_empty_without_cuda() -> None:
     assert capture_rng_state()["torch_cuda"] == []
+
+
+def test_malformed_rng_payloads_fail_without_advancing_streams() -> None:
+    random.seed(41)
+    np.random.seed(41)
+    torch.manual_seed(41)
+    base = copy.deepcopy(capture_rng_state())
+    malformed: list[dict[str, object]] = []
+
+    bad_cpu = copy.deepcopy(base)
+    bad_cpu["torch_cpu"] = [1, 2]
+    malformed.append(bad_cpu)
+
+    for mutation in ("short_key", "pos", "has_gauss", "missing_cached"):
+        bad = copy.deepcopy(base)
+        numpy_state = bad["numpy"]
+        assert isinstance(numpy_state, dict)
+        if mutation == "short_key":
+            numpy_state["key"] = [0, 1, 2]
+        elif mutation == "pos":
+            numpy_state["pos"] = 999
+        elif mutation == "has_gauss":
+            numpy_state["has_gauss"] = 2
+        else:
+            del numpy_state["cached_gaussian"]
+        malformed.append(bad)
+
+    bad_python = copy.deepcopy(base)
+    python_state = bad_python["python"]
+    assert isinstance(python_state, dict)
+    del python_state["gauss_next"]
+    malformed.append(bad_python)
+
+    for bad in malformed:
+        before = capture_rng_state()
+        with pytest.raises(ValueError):
+            restore_rng_state(bad)
+        assert capture_rng_state() == before

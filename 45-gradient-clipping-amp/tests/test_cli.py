@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 
 import pytest
@@ -98,6 +99,38 @@ def test_bf16_without_injection_has_no_skips(
     rows = _read_rows(workdir / "training_log.csv")
     assert len(rows) == 21
     assert sum(row[5] == "1" for row in rows[1:]) == 0
+
+
+def test_config_snapshot_records_effective_cli_values(
+    tmp_path: Path,
+) -> None:
+    workdir = tmp_path / "snapshot"
+    assert (
+        main(
+            [
+                "--workdir",
+                str(workdir),
+                "--steps",
+                "4",
+                "--no-inject",
+                "--skip-rate-window",
+                "4",
+                "--skip-rate-threshold",
+                "0.25",
+                "--skip-rate-fail-after",
+                "10",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(
+        (workdir / "run_config.json").read_text(encoding="utf-8")
+    )
+    assert payload["inject_inf_step"] is None
+    assert payload["device"] == "cpu"
+    assert payload["skip_rate_window"] == 4
+    assert payload["skip_rate_threshold"] == 0.25
+    assert payload["skip_rate_fail_after"] == 10
 
 
 def test_invalid_config_returns_two_without_run_directory(

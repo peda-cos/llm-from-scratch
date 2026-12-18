@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -18,10 +19,14 @@ from main import (
     MmapTokenStore,
     ShardFormatError,
     ShardedTokenizationPipeline,
+    TOKENS_DTYPE,
     ShardIndex,
+    TokenValueError,
+    _validate_tokens_dataset,
     load_shard_index,
     read_jsonl_documents,
     verify_shards,
+    write_shard_index,
 )
 from support import build_corpus, shard_path
 
@@ -210,3 +215,118 @@ def test_index_validation_rejects_each_contract_violation(
 
     with pytest.raises(IndexFormatError, match="cannot read shard index"):
         load_shard_index(tmp_path / "missing-index.json")
+
+
+def test_jsonl_reader_synthesizes_missing_id_and_rejects_bad_lines(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "sample.jsonl"
+    source.write_text('{"text": "hello"}\n', encoding="utf-8")
+    documents = list(read_jsonl_documents(source))
+    assert [document.document_id for document in documents] == ["sample:000001"]
+    assert documents[0].text == "hello"
+
+    bad_id = tmp_path / "bad-id.jsonl"
+    bad_id.write_text('{"id": "", "text": "x"}\n', encoding="utf-8")
+    with pytest.raises(DocumentFormatError):
+        list(read_jsonl_documents(bad_id))
+
+    invalid_utf8 = tmp_path / "invalid.jsonl"
+    invalid_utf8.write_bytes(b"\xff\n")
+    with pytest.raises(DocumentFormatError, match=r"invalid\.jsonl:1"):
+        list(read_jsonl_documents(invalid_utf8))
+
+
+def test_hdf5_validation_rejects_groups_bad_dtype_and_attrs(
+    tmp_path: Path,
+) -> None:
+    record = build_corpus(tmp_path / "built").index.shards[0]
+    checks = [
+        ("group", "group", TOKENS_DTYPE, 8),
+        ("big-endian", "dataset", ">u4", 8),
+        ("string-attr", "dataset", TOKENS_DTYPE, "8"),
+    ]
+    for name, kind, dtype, attr_value in checks:
+        path = tmp_path / f"{name}.h5"
+        with h5py.File(path, "w") as handle:
+            if kind == "group":
+                handle.create_group("tokens")
+                dataset = handle["tokens"]
+            else:
+                dataset = handle.create_dataset(
+                    "tokens",
+                    data=[1, 2, 3, 4, 5, 6, 7, 8],
+                    dtype=dtype,
+                    chunks=(8,),
+                )
+                dataset.attrs["token_count"] = attr_value
+        with h5py.File(path, "r") as handle:
+            with pytest.raises(ShardFormatError):
+                _validate_tokens_dataset(handle["tokens"], record, 8)
+
+
+def test_concurrent_index_writes_leave_complete_file(tmp_path: Path) -> None:
+    path = tmp_path / "shards.json"
+    indices = [
+        ShardIndex(
+            chunk_size=chunk,
+            vocab_size=257,
+            boundary_token_id=256,
+            total_tokens=0,
+            shards=(),
+        )
+        for chunk in (8, 16, 32, 64)
+    ]
+    barrier = threading.Barrier(len(indices))
+    errors: list[BaseException] = []
+
+    def writer(index: ShardIndex) -> None:
+        try:
+            barrier.wait()
+            write_shard_index(path, index)
+        except BaseException as exc:  # pragma: no cover - observed below
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=writer, args=(index,)) for index in indices
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    observed = json.loads(path.read_text(encoding="utf-8"))
+    assert observed["chunk_size"] in {8, 16, 32, 64}
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+class _InvalidTokenTokenizer:
+    vocab_size = 257
+    boundary_token_id = 256
+
+    def __init__(self, bad_token: int) -> None:
+        self.bad_token = bad_token
+
+    def encode(self, text: str) -> list[int]:
+        return [self.bad_token] if text == "bad" else [1]
+
+
+def test_pipeline_rejects_invalid_token_ids_without_artifacts(
+    tmp_path: Path,
+) -> None:
+    for bad_token in (257, -1, 256):
+        workdir = tmp_path / f"bad-{bad_token}"
+        pipeline = ShardedTokenizationPipeline(
+            workdir, _InvalidTokenTokenizer(bad_token), chunk_size=8
+        )
+        with pytest.raises(TokenValueError):
+            pipeline.run(
+                {
+                    "shard-0000": (
+                        CorpusDocument("a-1", "bad"),
+                        CorpusDocument("a-2", "ok"),
+                    )
+                }
+            )
+        assert not (workdir / "shards.json").exists()
+        assert not list(workdir.glob("*.partial"))

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -8,12 +9,16 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from torch import distributed as dist
 from main import (
     DemoConfig,
     ReduceMode,
+    _seeded,
+    all_reduce_grads_,
     build_model,
     make_batch,
     manual_all_reduce_matches_single_process,
+    mean_loss_across_ranks,
     split_batch,
 )
 from support import tiny_config
@@ -115,3 +120,44 @@ def test_make_batch_is_deterministic() -> None:
     assert torch.equal(first_inputs, second_inputs)
     assert torch.equal(first_targets, second_targets)
     assert not torch.equal(first_inputs, other_inputs)
+
+
+def test_collectives_require_initialized_matching_world_size(
+    tmp_path: Path,
+) -> None:
+    if dist.is_initialized():
+        pytest.skip("test expects an uninitialized default process group")
+    config = tiny_config(world_size=2)
+    model = build_model(config, config.seed)
+    with pytest.raises(RuntimeError, match="not initialized"):
+        all_reduce_grads_(model, 2)
+    with pytest.raises(RuntimeError, match="not initialized"):
+        mean_loss_across_ranks(torch.tensor(1.0), 2)
+
+    init_file = tmp_path / "pg"
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=0,
+        world_size=1,
+    )
+    try:
+        with pytest.raises(ValueError, match="world_size"):
+            all_reduce_grads_(model, 2)
+        with pytest.raises(ValueError, match="world_size"):
+            mean_loss_across_ranks(torch.tensor(1.0), 2)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_seeded_restores_cpu_rng_on_success_and_error() -> None:
+    torch.manual_seed(5)
+    before = torch.get_rng_state()
+    with _seeded(99):
+        torch.rand(3)
+    assert torch.equal(torch.get_rng_state(), before)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with _seeded(99):
+            raise RuntimeError("boom")
+    assert torch.equal(torch.get_rng_state(), before)

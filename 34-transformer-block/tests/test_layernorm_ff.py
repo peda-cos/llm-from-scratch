@@ -5,6 +5,7 @@ from typing import Any, cast
 import pytest
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 from main import FeedForward, LayerNorm, parameter_count
 
@@ -32,6 +33,22 @@ def test_layer_norm_matches_pytorch_reference() -> None:
 
     x = _randn((2, 5, 8), seed=3, dtype=torch.float64) * 3.0 + 1.0
     torch.testing.assert_close(layer_norm(x), reference(x), atol=1e-10, rtol=1e-10)
+
+
+def test_feedforward_dropout_is_after_second_linear() -> None:
+    ff = FeedForward(8, dropout=0.5, seed=1)
+    ff.train()
+    x = _randn((2, 5, 8), seed=2)
+
+    torch.manual_seed(7)
+    output = ff(x)
+    torch.manual_seed(7)
+    expected = ff.dropout(ff.linear2(F.gelu(ff.linear1(x))))
+    assert torch.equal(output, expected)
+
+    torch.manual_seed(7)
+    old = ff.linear2(ff.dropout(F.gelu(ff.linear1(x))))
+    assert not torch.equal(output, old)
 
 
 def test_layer_norm_rejects_invalid_arguments_and_input() -> None:

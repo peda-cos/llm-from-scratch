@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import errno
 import hashlib
 import hmac
@@ -110,11 +111,29 @@ def _require_int_list(
 
 def _parse_python_rng(value: object) -> tuple[int, tuple[int, ...], float | None]:
     payload = _require_mapping("rng.python", value)
+    expected_version, expected_state, _ = random.getstate()
     version = _require_int("rng.python.version", payload.get("version"), minimum=0)
+    if version != int(expected_version):
+        raise ValueError(
+            f"rng.python.version must be {expected_version}, got {version}"
+        )
     states = tuple(
-        _require_int_list("rng.python.state", payload.get("state"), minimum=0)
+        _require_int_list(
+            "rng.python.state",
+            payload.get("state"),
+            minimum=0,
+            maximum=0xFFFF_FFFF,
+        )
     )
-    gauss_raw = payload.get("gauss_next")
+    if len(states) != len(expected_state):
+        raise ValueError(
+            f"rng.python.state must have {len(expected_state)} entries, got {len(states)}"
+        )
+    if not 0 <= states[-1] < len(states):
+        raise ValueError("rng.python.state index is out of range")
+    if "gauss_next" not in payload:
+        raise ValueError("rng.python.gauss_next is missing")
+    gauss_raw = payload["gauss_next"]
     gauss_next = (
         None
         if gauss_raw is None
@@ -130,21 +149,28 @@ def _parse_numpy_rng(value: object) -> tuple[str, np.ndarray, int, int, float]:
     )
     if bit_generator != "MT19937":
         raise ValueError(f"unsupported NumPy bit generator: {bit_generator!r}")
+    _, expected_key, _, _, _ = np.random.get_state()
+    expected_key_length = int(cast(np.ndarray, expected_key).size)
     key = _require_int_list(
         "rng.numpy.key",
         payload.get("key"),
         minimum=0,
         maximum=NUMPY_SEED_LIMIT,
     )
-    if not key:
-        raise ValueError("rng.numpy.key must not be empty")
+    if len(key) != expected_key_length:
+        raise ValueError(
+            f"rng.numpy.key must have {expected_key_length} entries, got {len(key)}"
+        )
     pos = _require_int("rng.numpy.pos", payload.get("pos"), minimum=0)
+    if pos > len(key):
+        raise ValueError(f"rng.numpy.pos must be <= {len(key)}")
     has_gauss = _require_int("rng.numpy.has_gauss", payload.get("has_gauss"), minimum=0)
-    cached_raw = payload.get("cached_gaussian")
-    cached_gaussian = (
-        0.0
-        if cached_raw is None
-        else _require_float("rng.numpy.cached_gaussian", cached_raw)
+    if has_gauss not in (0, 1):
+        raise ValueError("rng.numpy.has_gauss must be 0 or 1")
+    if "cached_gaussian" not in payload:
+        raise ValueError("rng.numpy.cached_gaussian is missing")
+    cached_gaussian = _require_float(
+        "rng.numpy.cached_gaussian", payload["cached_gaussian"]
     )
     return (
         bit_generator,
@@ -157,8 +183,11 @@ def _parse_numpy_rng(value: object) -> tuple[str, np.ndarray, int, int, float]:
 
 def _parse_torch_cpu_rng(value: object) -> list[int]:
     state = _require_int_list("rng.torch_cpu", value, minimum=0, maximum=255)
-    if not state:
-        raise ValueError("rng.torch_cpu must not be empty")
+    expected_length = int(torch.get_rng_state().numel())
+    if len(state) != expected_length:
+        raise ValueError(
+            f"rng.torch_cpu must have {expected_length} entries, got {len(state)}"
+        )
     return state
 
 
@@ -175,7 +204,41 @@ def _parse_torch_cuda_rng(value: object) -> list[list[int]]:
                 maximum=255,
             )
         )
+    if states:
+        if not torch.cuda.is_available():
+            raise ValueError(
+                "checkpoint contains CUDA RNG state but CUDA is unavailable"
+            )
+        if len(states) != torch.cuda.device_count():
+            raise ValueError(
+                "checkpoint CUDA RNG state does not match the visible device count"
+            )
+        for index, state in enumerate(states):
+            expected_length = int(torch.cuda.get_rng_state(index).numel())
+            if len(state) != expected_length:
+                raise ValueError(
+                    f"rng.torch_cuda[{index}] must have {expected_length} entries, "
+                    f"got {len(state)}"
+                )
     return states
+
+
+@dataclass(frozen=True)
+class _ParsedRng:
+    python: tuple[int, tuple[int, ...], float | None]
+    numpy: tuple[str, np.ndarray, int, int, float]
+    torch_cpu: list[int]
+    torch_cuda: list[list[int]]
+
+
+def _parse_rng_state(state: object) -> _ParsedRng:
+    payload = _require_mapping("rng", state)
+    return _ParsedRng(
+        python=_parse_python_rng(payload.get("python")),
+        numpy=_parse_numpy_rng(payload.get("numpy")),
+        torch_cpu=_parse_torch_cpu_rng(payload.get("torch_cpu")),
+        torch_cuda=_parse_torch_cuda_rng(payload.get("torch_cuda")),
+    )
 
 
 def capture_rng_state() -> dict[str, object]:
@@ -209,25 +272,9 @@ def capture_rng_state() -> dict[str, object]:
     }
 
 
-def restore_rng_state(state: Mapping[str, object]) -> None:
-    """Restore RNG state captured by :func:`capture_rng_state`."""
-    payload = _require_mapping("rng", state)
-    python_version, python_state, python_gauss = _parse_python_rng(
-        payload.get("python")
-    )
-    numpy_name, numpy_key, numpy_pos, numpy_has_gauss, numpy_cached = (
-        _parse_numpy_rng(payload.get("numpy"))
-    )
-    torch_cpu = _parse_torch_cpu_rng(payload.get("torch_cpu"))
-    torch_cuda = _parse_torch_cuda_rng(payload.get("torch_cuda"))
-    if torch_cuda:
-        if not torch.cuda.is_available():
-            raise ValueError("checkpoint contains CUDA RNG state but CUDA is unavailable")
-        if len(torch_cuda) != torch.cuda.device_count():
-            raise ValueError(
-                "checkpoint CUDA RNG state does not match the visible device count"
-            )
-
+def _apply_rng_state(parsed: _ParsedRng) -> None:
+    python_version, python_state, python_gauss = parsed.python
+    numpy_name, numpy_key, numpy_pos, numpy_has_gauss, numpy_cached = parsed.numpy
     try:
         random.setstate((python_version, python_state, python_gauss))
     except (TypeError, ValueError) as exc:
@@ -239,16 +286,30 @@ def restore_rng_state(state: Mapping[str, object]) -> None:
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid NumPy RNG state: {exc}") from exc
     try:
-        torch.set_rng_state(torch.tensor(torch_cpu, dtype=torch.uint8))
+        torch.set_rng_state(torch.tensor(parsed.torch_cpu, dtype=torch.uint8))
     except (RuntimeError, TypeError, ValueError) as exc:
         raise ValueError(f"invalid Torch CPU RNG state: {exc}") from exc
-    if torch_cuda:
+    if parsed.torch_cuda:
         try:
             torch.cuda.set_rng_state_all(
-                [torch.tensor(values, dtype=torch.uint8) for values in torch_cuda]
+                [
+                    torch.tensor(values, dtype=torch.uint8)
+                    for values in parsed.torch_cuda
+                ]
             )
         except (RuntimeError, TypeError, ValueError) as exc:
             raise ValueError(f"invalid Torch CUDA RNG state: {exc}") from exc
+
+
+def restore_rng_state(state: Mapping[str, object]) -> None:
+    """Restore RNG state captured by :func:`capture_rng_state`."""
+    parsed = _parse_rng_state(state)
+    current = _parse_rng_state(capture_rng_state())
+    try:
+        _apply_rng_state(parsed)
+    except BaseException:
+        _apply_rng_state(current)
+        raise
 
 
 def _seed_training_rng(seed: int) -> None:
@@ -473,20 +534,69 @@ def _apply_training_payload(
     train_state = TrainState.from_dict(
         _require_mapping("train_state", train_state_payload)
     )
+    parsed_rng = _parse_rng_state(rng_mapping)
+
+    current_state = model.state_dict()
+    if set(model_mapping) != set(current_state):
+        missing = sorted(set(current_state) - set(model_mapping))
+        unexpected = sorted(set(model_mapping) - set(current_state))
+        raise ValueError(
+            f"model state mismatch: missing={missing}, unexpected={unexpected}"
+        )
+    for key, value in model_mapping.items():
+        if not isinstance(value, Tensor):
+            raise ValueError(f"model state entry {key!r} is not a tensor")
+        if tuple(value.shape) != tuple(current_state[key].shape):
+            raise ValueError(
+                f"model state shape mismatch for {key!r}: "
+                f"{tuple(value.shape)} != {tuple(current_state[key].shape)}"
+            )
+
+    model_snapshot = {
+        key: value.detach().clone() for key, value in current_state.items()
+    }
+    optimizer_snapshot = copy.deepcopy(optimizer.state_dict())
+    scheduler_snapshot = copy.deepcopy(scheduler.state_dict())
+    rng_snapshot = _parse_rng_state(capture_rng_state())
 
     try:
-        model.load_state_dict(model_mapping)
-    except RuntimeError as exc:
-        raise ValueError(f"model state mismatch: {exc}") from exc
-    try:
-        optimizer.load_state_dict(dict(optimizer_mapping))
-    except (KeyError, RuntimeError, ValueError) as exc:
-        raise ValueError(f"optimizer state mismatch: {exc}") from exc
-    try:
-        scheduler.load_state_dict(dict(scheduler_mapping))
-    except (KeyError, RuntimeError, ValueError) as exc:
-        raise ValueError(f"scheduler state mismatch: {exc}") from exc
-    restore_rng_state(rng_mapping)
+        try:
+            model.load_state_dict(model_mapping)
+        except RuntimeError as exc:
+            raise ValueError(f"model state mismatch: {exc}") from exc
+        try:
+            optimizer.load_state_dict(dict(optimizer_mapping))
+        except (KeyError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"optimizer state mismatch: {exc}") from exc
+        try:
+            scheduler.load_state_dict(dict(scheduler_mapping))
+        except (KeyError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"scheduler state mismatch: {exc}") from exc
+        _apply_rng_state(parsed_rng)
+    except BaseException as original:
+        rollback_errors: list[str] = []
+        try:
+            model.load_state_dict(model_snapshot)
+        except BaseException as exc:
+            rollback_errors.append(f"model: {exc}")
+        try:
+            optimizer.load_state_dict(optimizer_snapshot)
+        except BaseException as exc:
+            rollback_errors.append(f"optimizer: {exc}")
+        try:
+            scheduler.load_state_dict(scheduler_snapshot)
+        except BaseException as exc:
+            rollback_errors.append(f"scheduler: {exc}")
+        try:
+            _apply_rng_state(rng_snapshot)
+        except BaseException as exc:
+            rollback_errors.append(f"rng: {exc}")
+        if rollback_errors:
+            raise RuntimeError(
+                "checkpoint restore failed and rollback failed: "
+                + "; ".join(rollback_errors)
+            ) from original
+        raise
     return train_state
 
 

@@ -559,6 +559,7 @@ def test_demo_cli_contract_and_determinism(
     [
         ["--beta", "0"],
         ["--steps", "0"],
+        ["--steps", "1"],
         ["--warmup-epochs", "0"],
         ["--lr", "0"],
         ["--hidden", "15"],
@@ -575,3 +576,8 @@ def test_cli_rejects_invalid_configuration(
     captured = capsys.readouterr()
     assert "error:" in captured.err
     assert "Traceback" not in captured.err
+
+
+def test_demo_config_requires_at_least_two_steps() -> None:
+    with pytest.raises(ValueError, match="steps"):
+        DemoConfig(warmup_epochs=1, steps=1, hidden=16, num_heads=2, num_layers=1)

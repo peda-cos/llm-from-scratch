@@ -884,9 +884,7 @@ def generate(
     if len(ids) >= context_length:
         return ""
 
-    generator = (
-        torch.Generator().manual_seed(seed_value) if temp > 0.0 else None
-    )
+    generator: torch.Generator | None = None
     emitted: list[int] = []
     was_training = model.training
     try:
@@ -898,13 +896,26 @@ def generate(
             logits = cast(Tensor, model(token_ids))
             if logits.ndim != 3 or logits.shape[0] != 1:
                 raise ValueError("model must return logits of shape (1, T, V)")
+            if logits.shape[1] != len(ids):
+                raise ValueError(
+                    "model logits sequence length does not match the input"
+                )
             if logits.shape[-1] != VOCAB_SIZE:
                 raise ValueError(f"model logits must have vocabulary {VOCAB_SIZE}")
             next_logits = logits[0, -1, :]
+            if not bool(torch.isfinite(next_logits).all()):
+                raise ValueError("model logits must be finite")
             if temp == 0.0:
                 next_id = int(torch.argmax(next_logits).item())
             else:
-                probabilities = torch.softmax(next_logits / temp, dim=-1)
+                scaled = next_logits / temp
+                if not bool(torch.isfinite(scaled).all()):
+                    raise ValueError("temperature is too small for the logit range")
+                probabilities = torch.softmax(scaled, dim=-1)
+                if generator is None:
+                    generator = torch.Generator(device=next_logits.device).manual_seed(
+                        seed_value
+                    )
                 next_id = int(
                     torch.multinomial(
                         probabilities, num_samples=1, generator=generator
@@ -1087,6 +1098,7 @@ def train_sft(
     for epoch in range(1, epoch_count + 1):
         model.train()
         total_loss = 0.0
+        total_targets = 0
         batches = 0
         for input_ids, labels in loader:
             logits = cast(Tensor, model(input_ids))
@@ -1094,11 +1106,13 @@ def train_sft(
             optimizer.zero_grad(set_to_none=True)
             torch.autograd.backward(loss)
             optimizer.step()
-            total_loss += float(loss.item())
+            target_count = int((labels[:, 1:] != IGNORE_INDEX).sum().item())
+            total_loss += float(loss.item()) * target_count
+            total_targets += target_count
             batches += 1
         if batches == 0:
             raise ValueError("training loader produced no batches")
-        average = total_loss / batches
+        average = total_loss / max(1, total_targets)
         losses.append(average)
         if eval_fn is not None and epoch % interval == 0:
             result = eval_fn()
@@ -1110,7 +1124,13 @@ def train_sft(
             )
 
     if eval_fn is not None and (not evals or evals[-1][0] != epoch_count):
-        final_eval = eval_fn()
+        result = eval_fn()
+        evals.append((epoch_count, result))
+        final_eval = result
+        log(
+            f"epoch {epoch_count:>3d}: loss={average:.4f} "
+            f"exact_match={result.exact_match:.3f}"
+        )
     return SFTReport(tuple(losses), tuple(evals), final_eval)
 
 

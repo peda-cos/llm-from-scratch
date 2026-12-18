@@ -45,6 +45,17 @@ def test_token_embedding_parameter_count() -> None:
     assert token.embedding.weight.numel() == 40
 
 
+def test_seeded_embeddings_do_not_advance_global_rng() -> None:
+    torch.manual_seed(11)
+    before = torch.get_rng_state()
+    TokenEmbedding(10, 4, seed=3)
+    LearnedPositionalEmbedding(8, 4, seed=3)
+    assert torch.equal(torch.get_rng_state(), before)
+
+    TokenEmbedding(10, 4)
+    assert not torch.equal(torch.get_rng_state(), before)
+
+
 def test_token_embedding_seeded_init_is_reproducible() -> None:
     first = TokenEmbedding(128, 64, seed=11)
     replay = TokenEmbedding(128, 64, seed=11)

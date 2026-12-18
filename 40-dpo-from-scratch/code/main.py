@@ -895,7 +895,7 @@ class DemoConfig:
         warmup_rate = _require_float(
             "warmup_lr", self.warmup_lr, minimum=0.0
         )
-        _require_int("steps", self.steps, minimum=1)
+        _require_int("steps", self.steps, minimum=2)
         beta = _require_float("beta", self.beta, minimum=0.0)
         rate = _require_float("lr", self.lr, minimum=0.0)
         hidden = _require_int("hidden", self.hidden, minimum=1)

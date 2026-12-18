@@ -6,6 +6,7 @@ from pathlib import Path
 import h5py
 import pytest
 
+import main as main_module
 from main import load_shard_index, main, run_benchmark
 
 
@@ -21,6 +22,17 @@ def test_demo_is_repeatable_and_validates(tmp_path: Path, capsys: pytest.Capture
 
     assert main(["demo", "--workdir", str(workdir)]) == 0
     assert main(["validate", "--index", str(index_path)]) == 0
+
+
+def test_no_arguments_demo_oserror_returns_error_exit(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail_demo(path: Path) -> int:
+        raise OSError("disk failed")
+
+    monkeypatch.setattr(main_module, "run_demo", fail_demo)
+    assert main([]) == 1
+    assert "error:" in capsys.readouterr().err
 
 
 def test_no_arguments_runs_the_demo_in_the_current_directory(

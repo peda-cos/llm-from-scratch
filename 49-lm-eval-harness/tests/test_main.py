@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+import main as main_module
 from main import (
     METRIC_FNS,
     SCHEMA,
@@ -462,3 +464,74 @@ def test_load_all_tasks_missing_directory_and_empty_leaderboard(tmp_path: Path) 
         load_all_tasks(tmp_path / "missing")
     with pytest.raises(ValueError, match="no tasks"):
         run_leaderboard({}, ToyAdapter())
+
+
+def test_code_exec_rejects_format_attribute() -> None:
+    with pytest.raises(UnsafeCodeError):
+        compile_prediction(
+            'def f(x):\n    return "{0.__class__}".format(x)'
+        )
+    with pytest.raises(UnsafeCodeError):
+        compile_prediction("def f(x):\n    return x.format_map({})")
+
+
+def test_atomic_write_is_concurrent_and_keeps_old_file_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    path = tmp_path / "leaderboard.json"
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def writer(index: int) -> None:
+        try:
+            barrier.wait()
+            main_module._atomic_write_text(path, json.dumps({"index": index}))
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    assert json.loads(path.read_text(encoding="utf-8"))["index"] in {0, 1}
+    assert not list(tmp_path.glob("*.tmp"))
+
+    path.write_text("original", encoding="utf-8")
+
+    def fail_fsync(fd: int) -> None:
+        raise OSError("disk failure")
+
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    with pytest.raises(OSError):
+        main_module._atomic_write_text(path, "new")
+    assert path.read_text(encoding="utf-8") == "original"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_http_adapter_validates_timeout() -> None:
+    def transport(
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        timeout: float,
+    ) -> bytes:
+        raise AssertionError("no request expected")
+
+    for invalid_type in (True, "1"):
+        with pytest.raises(TypeError):
+            HttpAdapter(
+                "https://example.test/generate",
+                timeout=cast(float, invalid_type),
+                transport=transport,
+            )
+    for invalid_value in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            HttpAdapter(
+                "https://example.test/generate",
+                timeout=invalid_value,
+                transport=transport,
+            )

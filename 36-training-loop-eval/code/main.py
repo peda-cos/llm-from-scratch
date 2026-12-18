@@ -14,6 +14,7 @@ import math
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple, cast
@@ -94,7 +95,11 @@ def _validate_sequence(x: Tensor, d_model: int, context_length: int) -> None:
 
 
 def _validate_token_ids(
-    name: str, tokens: Tensor, context_length: int | None = None
+    name: str,
+    tokens: Tensor,
+    context_length: int | None = None,
+    *,
+    vocab_size: int | None = None,
 ) -> None:
     if tokens.ndim != 2:
         raise ValueError(
@@ -111,6 +116,10 @@ def _validate_token_ids(
             f"{name} sequence length {tokens.shape[1]} exceeds "
             f"context_length {context_length}"
         )
+    if vocab_size is not None and bool(
+        torch.any(tokens < 0) or torch.any(tokens >= vocab_size)
+    ):
+        raise ValueError(f"{name} token ids must be in [0, {vocab_size})")
 
 
 class LayerNorm(nn.Module):
@@ -188,14 +197,24 @@ class MultiHeadAttention(nn.Module):
             if residual_std is None
             else _require_float("residual_std", residual_std, minimum=0.0)
         )
-        generator = _make_generator(_require_seed(seed))
+        seed_value = _require_seed(seed)
+        generator = _make_generator(seed_value)
 
-        self.qkv_projection = nn.Linear(
-            self.d_model, 3 * self.d_model, bias=True
-        )
-        self.output_projection = nn.Linear(
-            self.d_model, self.d_model, bias=True
-        )
+        if seed_value is None:
+            self.qkv_projection = nn.Linear(
+                self.d_model, 3 * self.d_model, bias=True
+            )
+            self.output_projection = nn.Linear(
+                self.d_model, self.d_model, bias=True
+            )
+        else:
+            with torch.random.fork_rng():
+                self.qkv_projection = nn.Linear(
+                    self.d_model, 3 * self.d_model, bias=True
+                )
+                self.output_projection = nn.Linear(
+                    self.d_model, self.d_model, bias=True
+                )
         self.attention_dropout = nn.Dropout(dropout_value)
         _init_linear(self.qkv_projection, 0.02, generator)
         _init_linear(self.output_projection, output_std, generator)
@@ -269,11 +288,17 @@ class FeedForward(nn.Module):
             if residual_std is None
             else _require_float("residual_std", residual_std, minimum=0.0)
         )
-        generator = _make_generator(_require_seed(seed))
+        seed_value = _require_seed(seed)
+        generator = _make_generator(seed_value)
         hidden = self.expansion * self.d_model
 
-        self.input_projection = nn.Linear(self.d_model, hidden, bias=True)
-        self.output_projection = nn.Linear(hidden, self.d_model, bias=True)
+        if seed_value is None:
+            self.input_projection = nn.Linear(self.d_model, hidden, bias=True)
+            self.output_projection = nn.Linear(hidden, self.d_model, bias=True)
+        else:
+            with torch.random.fork_rng():
+                self.input_projection = nn.Linear(self.d_model, hidden, bias=True)
+                self.output_projection = nn.Linear(hidden, self.d_model, bias=True)
         self.activation = nn.GELU()
         self.dropout = nn.Dropout(dropout_value)
         _init_linear(self.input_projection, 0.02, generator)
@@ -405,40 +430,45 @@ class GPTModel(nn.Module):
         seed_value = _require_seed(seed)
         self.config = config
         generator = _make_generator(seed_value)
+        seed_context = (
+            torch.random.fork_rng()
+            if seed_value is not None
+            else nullcontext()
+        )
+        with seed_context:
+            self.token_embedding = nn.Embedding(
+                config.vocab_size, config.d_model
+            )
+            self.position_embedding = nn.Embedding(
+                config.context_length, config.d_model
+            )
+            self.embedding_dropout = nn.Dropout(config.dropout)
+            _init_embedding(self.token_embedding, 0.02, generator)
+            _init_embedding(self.position_embedding, 0.02, generator)
 
-        self.token_embedding = nn.Embedding(
-            config.vocab_size, config.d_model
-        )
-        self.position_embedding = nn.Embedding(
-            config.context_length, config.d_model
-        )
-        self.embedding_dropout = nn.Dropout(config.dropout)
-        _init_embedding(self.token_embedding, 0.02, generator)
-        _init_embedding(self.position_embedding, 0.02, generator)
-
-        residual_std = 0.02 / math.sqrt(2 * config.num_layers)
-        self.blocks = nn.ModuleList(
-            [
-                TransformerBlock(
-                    config.d_model,
-                    config.num_heads,
-                    config.context_length,
-                    mlp_expansion=config.mlp_expansion,
-                    dropout=config.dropout,
-                    residual_std=residual_std,
-                    seed=(
-                        None
-                        if seed_value is None
-                        else seed_value + 2 + index
-                    ),
-                )
-                for index in range(config.num_layers)
-            ]
-        )
-        self.final_norm = LayerNorm(config.d_model)
-        self.lm_head = nn.Linear(
-            config.d_model, config.vocab_size, bias=False
-        )
+            residual_std = 0.02 / math.sqrt(2 * config.num_layers)
+            self.blocks = nn.ModuleList(
+                [
+                    TransformerBlock(
+                        config.d_model,
+                        config.num_heads,
+                        config.context_length,
+                        mlp_expansion=config.mlp_expansion,
+                        dropout=config.dropout,
+                        residual_std=residual_std,
+                        seed=(
+                            None
+                            if seed_value is None
+                            else seed_value + 2 + index
+                        ),
+                    )
+                    for index in range(config.num_layers)
+                ]
+            )
+            self.final_norm = LayerNorm(config.d_model)
+            self.lm_head = nn.Linear(
+                config.d_model, config.vocab_size, bias=False
+            )
         self.lm_head.weight = self.token_embedding.weight
         self.register_buffer(
             "position_ids",
@@ -451,7 +481,12 @@ class GPTModel(nn.Module):
         return self.config.context_length
 
     def forward(self, idx: Tensor) -> Tensor:
-        _validate_token_ids("idx", idx, self.config.context_length)
+        _validate_token_ids(
+            "idx",
+            idx,
+            self.config.context_length,
+            vocab_size=self.config.vocab_size,
+        )
         token_vectors = self.token_embedding(idx)
         position_vectors = self.position_embedding(
             self.position_ids[: idx.shape[1]]
@@ -545,6 +580,9 @@ def generate(
                         f"input: {tuple(logits.shape[:2])} vs "
                         f"{tuple(active.shape)}"
                     )
+                _validate_token_ids(
+                    "idx", result, vocab_size=logits.shape[-1]
+                )
                 next_token = _sample_next_token(
                     logits[:, -1, :],
                     temperature=temperature_value,
@@ -655,6 +693,8 @@ def calc_loss_batch(
             f"model logits batch/sequence shape {tuple(logits.shape[:2])} "
             f"does not match inputs {tuple(inputs.shape)}"
         )
+    _validate_token_ids("inputs", inputs, vocab_size=logits.shape[-1])
+    _validate_token_ids("targets", targets, vocab_size=logits.shape[-1])
     loss: Tensor = F.cross_entropy(
         logits.reshape(-1, logits.shape[-1]), targets.reshape(-1)
     )

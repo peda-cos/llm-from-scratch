@@ -3,11 +3,15 @@ from __future__ import annotations
 import argparse
 import ast
 import builtins
+import errno
 import hashlib
 import json
+import math
 import operator
+import os
 import re
 import sys
+import tempfile
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -231,11 +235,42 @@ _ARITHMETIC_OPS: dict[str, Callable[[int, int], int | float]] = {
 }
 
 
+def _fsync_directory(path: Path) -> None:
+    unsupported = {errno.EINVAL, errno.ENOTSUP}
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        if exc.errno in unsupported:
+            return
+        raise
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in unsupported:
+                raise
+    finally:
+        os.close(fd)
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
+    fd, temporary_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        _fsync_directory(path.parent)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def seed_fixture_tasks(target_dir: Path) -> list[Path]:
@@ -466,7 +501,6 @@ _SAFE_BUILTIN_NAMES = (
     "enumerate",
     "filter",
     "float",
-    "format",
     "frozenset",
     "hex",
     "int",
@@ -514,6 +548,10 @@ def compile_prediction(source: str) -> CodeType:
             raise UnsafeCodeError(f"dunder name {node.id!r} is not allowed")
         if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
             raise UnsafeCodeError(f"dunder attribute {node.attr!r} is not allowed")
+        if isinstance(node, ast.Attribute) and node.attr in {"format", "format_map"}:
+            raise UnsafeCodeError(
+                f"attribute {node.attr!r} is not allowed in code predictions"
+            )
     return compile(tree, "<prediction>", "exec")
 
 
@@ -652,12 +690,14 @@ class HttpAdapter:
     ) -> None:
         if not endpoint:
             raise ValueError("endpoint must not be empty")
-        if timeout <= 0:
-            raise ValueError("timeout must be positive")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError("timeout must be a number")
+        if not math.isfinite(float(timeout)) or timeout <= 0:
+            raise ValueError("timeout must be positive and finite")
         self._endpoint = endpoint
         self._api_key = api_key
         self._model = model
-        self._timeout = timeout
+        self._timeout = float(timeout)
         self._transport = transport if transport is not None else _urllib_transport
 
     @property

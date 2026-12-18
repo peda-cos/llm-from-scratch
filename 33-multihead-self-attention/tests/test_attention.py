@@ -11,10 +11,22 @@ from torch.nn import functional as F
 
 from main import (
     MultiHeadSelfAttention,
+    _ToyLanguageModel,
     attention_entropy,
     main,
     parameter_count,
 )
+
+
+def test_seeded_attention_constructors_preserve_global_rng() -> None:
+    torch.manual_seed(13)
+    before = torch.get_rng_state()
+    MultiHeadSelfAttention(8, 2, 4, seed=3)
+    _ToyLanguageModel(11, 8, 2, 4, seed=3)
+    assert torch.equal(torch.get_rng_state(), before)
+
+    MultiHeadSelfAttention(8, 2, 4)
+    assert not torch.equal(torch.get_rng_state(), before)
 
 
 def _randn(

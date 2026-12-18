@@ -19,7 +19,9 @@ from torch import Tensor, nn
 
 OptimizerName = Literal["sgd", "adamw"]
 
-DEFAULT_CONFIG_PATH = Path("configs/sweep.json")
+DEFAULT_CONFIG_PATH = (
+    Path(__file__).resolve().parent.parent / "configs" / "sweep.json"
+)
 DEFAULT_WORKDIR = Path("outputs")
 CURVE_FILENAME = "accum-curve.json"
 SKILL_FILENAME = "skill-gradient-accumulation.md"

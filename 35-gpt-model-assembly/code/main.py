@@ -126,7 +126,9 @@ def _validate_sequence_input(
 
 
 def _validate_token_input(
-    idx: Tensor, context_length: int | None = None
+    idx: Tensor,
+    context_length: int | None = None,
+    vocab_size: int | None = None,
 ) -> tuple[int, int]:
     if idx.ndim != 2:
         raise ValueError(f"idx must have shape (B, T), got {tuple(idx.shape)}")
@@ -141,6 +143,10 @@ def _validate_token_input(
         raise ValueError(
             f"sequence length {length} exceeds context_length {context_length}"
         )
+    if bool(torch.any(idx < 0)):
+        raise ValueError("token ids must be non-negative")
+    if vocab_size is not None and bool(torch.any(idx >= vocab_size)):
+        raise ValueError(f"token ids must be in [0, {vocab_size})")
     return batch, length
 
 
@@ -530,7 +536,9 @@ class GPTModel(nn.Module):
         return self.config.context_length
 
     def forward(self, idx: Tensor) -> Tensor:
-        _, length = _validate_token_input(idx, self.config.context_length)
+        _, length = _validate_token_input(
+            idx, self.config.context_length, self.config.vocab_size
+        )
         token_vectors = self.token_embedding(idx)
         position_vectors = self.position_embedding(
             self.position_ids[:length]
@@ -610,7 +618,9 @@ def generate(
     generator: torch.Generator | None = None,
 ) -> Tensor:
     """Autoregressively sample tokens, sliding the active context window."""
-    _validate_token_input(idx, None)
+    model_config = getattr(model, "config", None)
+    config_vocab = getattr(model_config, "vocab_size", None)
+    _validate_token_input(idx, None, config_vocab)
     max_new_tokens_value = _require_nonnegative_int(
         "max_new_tokens", max_new_tokens
     )
@@ -649,6 +659,8 @@ def generate(
                         f"input: {tuple(logits.shape[:2])} vs "
                         f"{tuple(idx_cond.shape)}"
                     )
+                if config_vocab is None:
+                    _validate_token_input(result, None, int(logits.shape[-1]))
                 next_token = sample_next_token(
                     logits[:, -1, :],
                     temperature=temperature_value,

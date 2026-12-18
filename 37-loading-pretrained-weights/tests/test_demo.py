@@ -59,7 +59,7 @@ def test_main_runs_demo_and_prints_the_contract(
     assert "load_error: checkpoint validation failed:" in captured.out
     assert "report: loaded=0 missing=0 unexpected=0 ignored=0 shape_mismatch=1" in captured.out
     assert "mismatch: source=h.0.attn.c_attn.weight" in captured.out
-    assert "source_shape=(16, 24)" in captured.out
+    assert "source_shape=(16, 49)" in captured.out
     assert "expected_source_shape=(16, 48)" in captured.out
     assert "check: model_unchanged=true" in captured.out
     assert "summary: loaded=28 ignored=0 tokens_changed=true model_unchanged=true" in captured.out

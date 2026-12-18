@@ -10,7 +10,9 @@ from main import (
     ByteTokenizer,
     SlidingWindowDataset,
     _encode_corpus_to_ids,
+    _run_epoch,
     epoch_seed,
+    main,
     make_dataloader,
 )
 
@@ -280,3 +282,49 @@ def test_committed_corpus_pipeline() -> None:
     input_ids, target_ids = next(iter(loader))
     assert input_ids.shape == target_ids.shape == (8, 16)
     assert torch.equal(input_ids[:, 1:], target_ids[:, :-1])
+
+
+def test_sequence_input_rejects_non_integral_bool_and_negative_ids() -> None:
+    with pytest.raises(TypeError):
+        SlidingWindowDataset(cast(Any, [1.9, 2.0, 3.0]), 2)
+    with pytest.raises(TypeError):
+        SlidingWindowDataset([True, False, True], 2)
+    with pytest.raises(ValueError):
+        SlidingWindowDataset([-1, 2, 3], 2)
+
+
+def test_epoch_order_tracks_indices_with_identical_first_tokens(
+    tmp_path: Path,
+) -> None:
+    ids = torch.tensor([1, 2, 3, 1, 2, 3], dtype=torch.long)
+    dataset = SlidingWindowDataset(ids, 2, 2)
+    first, _ = _run_epoch(dataset, 1, 0, 0, report_first=False)
+    second, _ = _run_epoch(dataset, 1, 0, 1, report_first=False)
+    assert sorted(first) == [0, 1]
+    assert sorted(second) == [0, 1]
+    assert first != second
+
+    single = SlidingWindowDataset(torch.tensor([1, 2, 3]), 2, 2)
+    order, _ = _run_epoch(single, 1, 7, 0, report_first=False)
+    assert order == [0]
+
+    corpus = tmp_path / "tiny.txt"
+    corpus.write_bytes(b"0123456789abcdef\n")
+    assert (
+        main(
+            [
+                "demo",
+                "--corpus",
+                str(corpus),
+                "--context-length",
+                "16",
+                "--stride",
+                "16",
+                "--batch-size",
+                "1",
+                "--epochs",
+                "2",
+            ]
+        )
+        == 0
+    )

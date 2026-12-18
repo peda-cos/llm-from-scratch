@@ -13,6 +13,38 @@ from main import (
 )
 
 
+def test_seeded_model_constructor_preserves_global_rng() -> None:
+    torch.manual_seed(19)
+    before = torch.get_rng_state()
+    GPTModel(_tiny_config(), seed=5)
+    assert torch.equal(torch.get_rng_state(), before)
+
+    GPTModel(_tiny_config(), seed=None)
+    assert not torch.equal(torch.get_rng_state(), before)
+
+
+def test_generate_rejects_invalid_prompt_and_scripted_logits() -> None:
+    config = _tiny_config()
+    model = GPTModel(config, seed=5)
+    with pytest.raises(ValueError):
+        generate(model, torch.tensor([[config.vocab_size]]), max_new_tokens=1)
+    with pytest.raises(ValueError):
+        generate(model, torch.empty((1, 0), dtype=torch.long), max_new_tokens=1)
+
+    class _ScriptedModel(nn.Module):
+        context_length = 64
+
+        def forward(self, idx: Tensor) -> Tensor:
+            return torch.zeros((1, 1, config.vocab_size))
+
+    with pytest.raises(ValueError):
+        generate(
+            _ScriptedModel(),
+            torch.tensor([[1, 2]]),
+            max_new_tokens=1,
+        )
+
+
 def _tiny_config() -> GPTConfig:
     return GPTConfig(
         vocab_size=16,

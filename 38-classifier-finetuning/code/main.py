@@ -224,7 +224,8 @@ def make_sms_fixture(count: int = 800, seed: int = 0) -> SMSFixture:
     if total % 2 != 0:
         raise ValueError("count must be even")
     seed_value = _require_seed(seed)
-    assert seed_value is not None
+    if seed_value is None:
+        raise TypeError("seed must be an int")
     per_class = total // 2
     rng = random.Random(seed_value)
 
@@ -264,7 +265,8 @@ def stratified_split(
     if fraction <= 0.0 or fraction >= 1.0:
         raise ValueError("train_fraction must be strictly between 0 and 1")
     seed_value = _require_seed(seed)
-    assert seed_value is not None
+    if seed_value is None:
+        raise TypeError("seed must be an int")
     rng = random.Random(seed_value)
 
     by_class: dict[int, list[int]] = {0: [], 1: []}
@@ -687,7 +689,8 @@ def pretrain_quick(
     if rate == 0.0:
         raise ValueError("learning_rate must be > 0")
     seed_value = _require_seed(seed)
-    assert seed_value is not None
+    if seed_value is None:
+        raise TypeError("seed must be an int")
     if not texts:
         raise ValueError("texts must not be empty")
     if any(len(tokenizer.encode(text)) < 2 for text in texts):
@@ -714,6 +717,7 @@ def pretrain_quick(
                 generator=torch.Generator().manual_seed(seed_value + epoch),
             )
             epoch_loss = 0.0
+            epoch_targets = 0
             batches = 0
             for start in range(0, order.numel(), batch_size_value):
                 batch = ids[order[start : start + batch_size_value]]
@@ -728,9 +732,11 @@ def pretrain_quick(
                 optimizer.zero_grad(set_to_none=True)
                 torch.autograd.backward(loss)
                 optimizer.step()
-                epoch_loss += float(loss.item())
+                valid_targets = int((targets != PAD_ID).sum().item())
+                epoch_loss += float(loss.item()) * valid_targets
+                epoch_targets += valid_targets
                 batches += 1
-            losses.append(epoch_loss / max(1, batches))
+            losses.append(epoch_loss / max(1, epoch_targets))
     finally:
         body.train(was_training)
     return tuple(losses)

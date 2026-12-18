@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
 
+import main as main_module
 from main import (
     BYTE_VOCAB_SIZE,
     CATEGORY_ORDER,
@@ -423,6 +424,44 @@ def test_generate_temperature_is_seeded_and_validated() -> None:
         generate(model, tokenizer, "hi", seed=-1)
 
 
+def test_generate_rejects_bad_shapes_and_nonfinite_scaled_logits() -> None:
+    tokenizer = InstructionTokenizer()
+
+    class _WrongLengthModel(nn.Module):
+        context_length = 64
+
+        def forward(self, token_ids: Tensor) -> Tensor:
+            batch = token_ids.shape[0]
+            return torch.zeros((batch, 1, VOCAB_SIZE))
+
+    class _NonFiniteModel(nn.Module):
+        context_length = 64
+
+        def forward(self, token_ids: Tensor) -> Tensor:
+            batch, length = token_ids.shape
+            logits = torch.zeros((batch, length, VOCAB_SIZE))
+            logits[:, -1, 0] = float("nan")
+            return logits
+
+    with pytest.raises(ValueError, match="sequence length"):
+        generate(_WrongLengthModel(), tokenizer, "hi", max_new_tokens=1)
+    with pytest.raises(ValueError, match="finite"):
+        generate(_NonFiniteModel(), tokenizer, "hi", max_new_tokens=1)
+
+    scripted = _ScriptedModel(
+        [ord("a")],
+        start_length=len(tokenizer.encode_prefix("hi")),
+    )
+    with pytest.raises(ValueError, match="temperature"):
+        generate(
+            scripted,
+            tokenizer,
+            "hi",
+            temperature=1e-308,
+            max_new_tokens=1,
+        )
+
+
 def test_exact_match_normalizes_only_case_and_whitespace() -> None:
     assert normalize_text("  Hello   World ") == "hello world"
     assert exact_match(" Paris. ", "paris.") == 1.0
@@ -515,6 +554,76 @@ def test_train_sft_reduces_loss_and_calls_eval() -> None:
         )
     with pytest.raises(ValueError):
         train_sft(model, loader, optimizer, epochs=0, log=_ignore)
+
+
+def test_train_sft_logs_final_eval_and_weights_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tokenizer = InstructionTokenizer()
+    pairs = make_dataset(0)[:4]
+    dataset = SFTDataset(pairs, tokenizer)
+    loader: DataLoader[tuple[Tensor, Tensor]] = DataLoader(
+        dataset, batch_size=2, shuffle=False, collate_fn=sft_collate
+    )
+    model = TinyGPT(_tiny_config(max_len=64), seed=0)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-2)
+    lines: list[str] = []
+    calls: list[int] = []
+
+    def eval_fn() -> EvalResult:
+        calls.append(1)
+        return EvalResult(0, 1, 0.0, (), ())
+
+    report = train_sft(
+        model,
+        loader,
+        optimizer,
+        epochs=3,
+        eval_every=2,
+        eval_fn=eval_fn,
+        log=lines.append,
+    )
+    assert [epoch for epoch, _ in report.evals] == [2, 3]
+    assert len(calls) == 2
+    assert report.final_eval == report.evals[-1][1]
+    assert any("epoch   3:" in line for line in lines)
+
+    batches = [
+        (
+            torch.tensor([[INST_ID, ord("a"), RESP_ID, ord("b")]]),
+            torch.tensor(
+                [[IGNORE_INDEX, IGNORE_INDEX, ord("x"), ord("y")]]
+            ),
+        ),
+        (
+            torch.tensor([[INST_ID, ord("a"), RESP_ID, ord("b")]]),
+            torch.tensor(
+                [[IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, ord("z")]]
+            ),
+        ),
+    ]
+    counts = [
+        int((labels[:, 1:] != IGNORE_INDEX).sum().item())
+        for _, labels in batches
+    ]
+    assert counts == [2, 1]
+
+    call_count = 0
+
+    def fake_sft_loss(logits: Tensor, labels: Tensor) -> Tensor:
+        nonlocal call_count
+        call_count += 1
+        return logits.sum() * 0.0 + (2.0 if call_count == 1 else 5.0)
+
+    monkeypatch.setattr(main_module, "sft_loss", fake_sft_loss)
+    weighted = train_sft(
+        model,
+        batches,
+        optimizer,
+        epochs=1,
+        log=_ignore,
+    )
+    assert weighted.losses[0] == pytest.approx((2.0 * 2 + 5.0 * 1) / 3)
 
 
 def test_demo_cli_prints_contract(capsys: pytest.CaptureFixture[str]) -> None:

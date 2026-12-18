@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import urllib.error
 import urllib.request
+from email.message import Message
 from pathlib import Path
 from typing import Any, cast
 
@@ -232,3 +235,160 @@ def test_checksum_mismatch_removes_partial_state(tmp_path: Path) -> None:
         assert not plan.cache_path.exists()
         assert not plan.partial_path.exists()
         assert not plan.checkpoint_path.exists()
+
+
+class _FakeResponse:
+    def __init__(
+        self,
+        status: int,
+        body: bytes,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.status = status
+        self._body = io.BytesIO(body)
+        self.headers = Message()
+        for key, value in (headers or {}).items():
+            self.headers[key] = value
+
+    def read(self, amount: int = -1) -> bytes:
+        return self._body.read(amount)
+
+    def close(self) -> None:
+        self._body.close()
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+def _write_partial_checkpoint(
+    plan: ShardPlan,
+    payload: bytes,
+    *,
+    expected_size: int | None,
+    etag: str | None,
+) -> None:
+    plan.partial_path.parent.mkdir(parents=True, exist_ok=True)
+    plan.partial_path.write_bytes(payload)
+    plan.checkpoint_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "shard_id": plan.shard_id,
+                "url": plan.url,
+                "verified_bytes": len(payload),
+                "expected_size": expected_size,
+                "sha256_prefix": hashlib.sha256(payload).hexdigest(),
+                "etag": etag,
+                "last_modified": None,
+                "attempts": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_416_with_changed_checkpoint_size_restarts_full(tmp_path: Path) -> None:
+    old_partial = b"a" * 500
+    fresh = b"new-representation"
+    plan = _plan(tmp_path, "https://example.invalid/shard.zst")
+    _write_partial_checkpoint(
+        plan, old_partial, expected_size=1000, etag='"v1"'
+    )
+    requests: list[urllib.request.Request] = []
+
+    def opener(request: urllib.request.Request) -> _FakeResponse:
+        requests.append(request)
+        if len(requests) == 1:
+            headers = Message()
+            headers["Content-Range"] = "bytes */500"
+            headers["ETag"] = '"v1"'
+            raise urllib.error.HTTPError(
+                request.full_url, 416, "Range Not Satisfiable", headers, None
+            )
+        return _FakeResponse(
+            200,
+            fresh,
+            {"Content-Length": str(len(fresh)), "ETag": '"v2"'},
+        )
+
+    downloader = StreamingDownloader(chunk_size=4, opener=cast(Any, opener))
+    result = downloader.download(plan)
+    assert result.reused is False
+    assert plan.cache_path.read_bytes() == fresh
+    assert len(requests) == 2
+    assert requests[1].get_header("Range") is None
+
+
+def test_206_missing_etag_restarts_instead_of_combining(tmp_path: Path) -> None:
+    old_partial = b"old-prefix"
+    fresh = b"fresh-complete-body"
+    plan = _plan(tmp_path, "https://example.invalid/shard.zst")
+    _write_partial_checkpoint(
+        plan, old_partial, expected_size=None, etag='"v1"'
+    )
+    requests: list[urllib.request.Request] = []
+
+    def opener(request: urllib.request.Request) -> _FakeResponse:
+        requests.append(request)
+        if len(requests) == 1:
+            remaining = fresh[len(old_partial) :]
+            return _FakeResponse(
+                206,
+                remaining,
+                {
+                    "Content-Range": (
+                        f"bytes {len(old_partial)}-{len(fresh) - 1}/{len(fresh)}"
+                    ),
+                    "Content-Length": str(len(remaining)),
+                },
+            )
+        return _FakeResponse(
+            200,
+            fresh,
+            {"Content-Length": str(len(fresh)), "ETag": '"v1"'},
+        )
+
+    downloader = StreamingDownloader(chunk_size=4, opener=cast(Any, opener))
+    downloader.download(plan)
+    assert plan.cache_path.read_bytes() == fresh
+    assert len(requests) == 2
+    assert requests[0].get_header("Range") is not None
+    assert requests[1].get_header("Range") is None
+
+
+def test_200_without_length_clears_stale_expected_size(tmp_path: Path) -> None:
+    old_partial = b"x" * 20
+    fresh = b"small"
+    plan = _plan(tmp_path, "https://example.invalid/shard.zst")
+    _write_partial_checkpoint(
+        plan, old_partial, expected_size=1000, etag=None
+    )
+    calls = 0
+
+    def opener(request: urllib.request.Request) -> _FakeResponse:
+        nonlocal calls
+        calls += 1
+        return _FakeResponse(200, fresh)
+
+    downloader = StreamingDownloader(chunk_size=3, opener=cast(Any, opener))
+    downloader.download(plan)
+    assert calls == 1
+    assert plan.cache_path.read_bytes() == fresh
+
+
+def test_query_token_not_written_and_refreshed_url_resumes(tmp_path: Path) -> None:
+    payload = _payload(DOCS)
+    with LocalRangeServer(payload, fail_first_get_after=24) as server:
+        first_plan = _plan(tmp_path, f"{server.url}?token=old-secret")
+        with pytest.raises(IncompleteDownloadError):
+            _download(first_plan)
+        checkpoint_text = first_plan.checkpoint_path.read_text(encoding="utf-8")
+        assert "old-secret" not in checkpoint_text
+        second_plan = _plan(tmp_path, f"{server.url}?token=new-secret")
+        result = _download(second_plan, resume_only=True)
+        assert result.reused is False
+        assert result.resumed_from_bytes == 24
+        assert second_plan.cache_path.read_bytes() == payload

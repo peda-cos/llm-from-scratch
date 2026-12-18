@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import operator
 import sys
 import time
 from collections.abc import Sequence
@@ -75,7 +76,18 @@ class SlidingWindowDataset(Dataset[tuple[Tensor, Tensor]]):
         if isinstance(token_ids, Tensor):
             ids: Tensor = token_ids
         else:
-            ids = torch.tensor(list(token_ids), dtype=torch.long)
+            values: list[int] = []
+            for value in token_ids:
+                if isinstance(value, bool):
+                    raise TypeError("token_ids must contain integers")
+                try:
+                    token = operator.index(value)
+                except TypeError as exc:
+                    raise TypeError("token_ids must contain integers") from exc
+                if token < 0:
+                    raise ValueError("token_ids must be non-negative")
+                values.append(token)
+            ids = torch.tensor(values, dtype=torch.long)
 
         if ids.ndim != 1:
             raise ValueError("token_ids must be one-dimensional")
@@ -110,6 +122,20 @@ class SlidingWindowDataset(Dataset[tuple[Tensor, Tensor]]):
         start = index * self.stride
         window = self.token_ids[start : start + self.context_length + 1]
         return window[:-1], window[1:]
+
+
+class _IndexedWindowDataset(Dataset[tuple[Tensor, Tensor, int]]):
+    """Expose the example index alongside each window for order checks."""
+
+    def __init__(self, dataset: SlidingWindowDataset) -> None:
+        self.dataset = dataset
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __getitem__(self, index: int) -> tuple[Tensor, Tensor, int]:
+        input_ids, target_ids = self.dataset[index]
+        return input_ids, target_ids, index
 
 
 def epoch_seed(base_seed: int, epoch_index: int) -> int:
@@ -173,19 +199,23 @@ def _run_epoch(
     *,
     report_first: bool,
 ) -> tuple[list[int], float]:
-    loader = make_dataloader(
-        dataset,
-        batch_size,
-        base_seed=base_seed,
-        epoch_index=epoch_index,
+    generator = torch.Generator()
+    generator.manual_seed(epoch_seed(base_seed, epoch_index))
+    shuffle = len(dataset) > 0
+    loader = DataLoader(
+        _IndexedWindowDataset(dataset),
+        batch_size=batch_size,
+        shuffle=shuffle,
+        generator=generator if shuffle else None,
         drop_last=True,
+        num_workers=0,
     )
     expected_shape = (batch_size, dataset.context_length)
     starts: list[int] = []
     first = True
     started = time.perf_counter()
 
-    for input_ids, target_ids in loader:
+    for input_ids, target_ids, indices in loader:
         if input_ids.shape != expected_shape or target_ids.shape != expected_shape:
             raise AssertionError(
                 f"shape contract violated: input={tuple(input_ids.shape)} "
@@ -196,7 +226,7 @@ def _run_epoch(
         if not torch.equal(input_ids[:, 1:], target_ids[:, :-1]):
             raise AssertionError("shift-by-one contract violated")
 
-        starts.extend(int(token) for token in input_ids[:, 0].tolist())
+        starts.extend(int(index) for index in indices.tolist())
         if first and report_first:
             print(
                 f"epoch {epoch_index}: batch=1 input_shape={tuple(input_ids.shape)} "
@@ -300,7 +330,7 @@ def _run_demo(args: argparse.Namespace) -> int:
         raise AssertionError("same seed and epoch did not reproduce the batch order")
     print(f"order_check=ok (epoch 0 replay with base_seed={base_seed})")
 
-    if epochs > 1 and all_starts[0] == all_starts[1]:
+    if epochs > 1 and len(dataset) > 1 and all_starts[0] == all_starts[1]:
         raise AssertionError("epoch 0 and epoch 1 produced the same batch order")
     if epochs > 1:
         print("epoch_order_change=ok")
