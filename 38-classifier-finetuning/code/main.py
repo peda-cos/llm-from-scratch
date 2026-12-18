@@ -466,6 +466,7 @@ class LMBody(nn.Module):
     """Token/position embeddings, transformer blocks, and a final norm."""
 
     _config: ModelConfig
+    position_ids: Tensor
 
     def __init__(
         self,
@@ -487,6 +488,11 @@ class LMBody(nn.Module):
         )
         self.position_embedding = nn.Embedding(
             config.context_length, config.d_model
+        )
+        self.register_buffer(
+            "position_ids",
+            torch.arange(config.context_length, dtype=torch.long),
+            persistent=False,
         )
         self.blocks = nn.ModuleList(
             [
@@ -550,9 +556,8 @@ class LMBody(nn.Module):
         ):
             raise ValueError("token ids must be in [0, vocab_size)")
 
-        positions = torch.arange(length, device=token_ids.device)
         hidden = self.token_embedding(token_ids) + self.position_embedding(
-            positions
+            self.position_ids[:length]
         )
         for block in self.blocks:
             hidden = block(hidden)

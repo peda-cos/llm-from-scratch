@@ -181,11 +181,19 @@ class StepLog:
 def grad_l2_norm(model: nn.Module) -> float:
     """L2 norm of all parameter gradients concatenated into one vector."""
 
-    total = 0.0
+    groups: dict[tuple[str, str], list[Tensor]] = {}
     for parameter in model.parameters():
         gradient = parameter.grad
-        if gradient is not None:
-            total += float(gradient.detach().pow(2).sum().item())
+        if gradient is None:
+            continue
+        key = (str(gradient.device), str(gradient.dtype))
+        groups.setdefault(key, []).append(
+            gradient.detach().pow(2).sum()
+        )
+    total = 0.0
+    for group in groups.values():
+        values = cast(list[float], torch.stack(group).tolist())
+        total += sum(float(value) for value in values)
     return math.sqrt(total)
 
 

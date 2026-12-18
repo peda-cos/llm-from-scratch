@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import functools
 import hashlib
 import hmac
 import http.client
@@ -624,13 +625,12 @@ class StreamingDownloader:
                             raise ChecksumMismatch(
                                 f"{plan.shard_id}: server sent more than {expected_size} bytes"
                             )
-                        next_hash = hasher.copy()
-                        next_hash.update(chunk)
+                        hasher.update(chunk)
                         self._write_checkpoint(
                             plan,
                             verified_bytes=next_offset,
                             expected_size=expected_size,
-                            sha256_prefix=next_hash.hexdigest(),
+                            sha256_prefix=hasher.hexdigest(),
                             etag=etag,
                             last_modified=last_modified,
                             attempts=attempts,
@@ -638,7 +638,6 @@ class StreamingDownloader:
                         fh.write(chunk)
                         fh.flush()
                         os.fsync(fh.fileno())
-                        hasher = next_hash
                         offset = next_offset
                         downloaded += len(chunk)
             except ChecksumMismatch:
@@ -976,6 +975,7 @@ class ZstdDocIterator:
             raise DocumentFormatError(f"{self.shard_id}: cannot open zstd stream: {exc}") from exc
 
         buffer = bytearray()
+        start = 0
         offset = 0
         index = 0
         try:
@@ -992,28 +992,34 @@ class ZstdDocIterator:
                     self._bytes_read += len(chunk)
                     buffer.extend(chunk)
                     while True:
-                        newline = buffer.find(b"\n")
+                        newline = buffer.find(b"\n", start)
                         if newline < 0:
                             break
-                        if newline > self.max_line_bytes:
+                        if newline - start > self.max_line_bytes:
                             raise DocumentFormatError(
                                 f"{self.shard_id}: line {index + 1} exceeds "
                                 f"{self.max_line_bytes} bytes"
                             )
-                        raw = bytes(buffer[:newline])
-                        del buffer[: newline + 1]
+                        raw = bytes(buffer[start:newline])
+                        start = newline + 1
                         index += 1
                         document = self._parse_line(raw, index, offset)
-                        offset += newline + 1
+                        offset += len(raw) + 1
                         yield document
-                    if len(buffer) > self.max_line_bytes:
+                        if start and (
+                            start >= self.read_size
+                            or start * 2 >= len(buffer)
+                        ):
+                            del buffer[:start]
+                            start = 0
+                    if len(buffer) - start > self.max_line_bytes:
                         raise DocumentFormatError(
                             f"{self.shard_id}: line {index + 1} exceeds "
                             f"{self.max_line_bytes} bytes"
                         )
-            if buffer:
+            if start < len(buffer):
                 index += 1
-                document = self._parse_line(bytes(buffer), index, offset)
+                document = self._parse_line(bytes(buffer[start:]), index, offset)
                 yield document
         except zstandard.ZstdError as exc:
             raise DocumentFormatError(f"{self.shard_id}: invalid zstd stream: {exc}") from exc
@@ -1096,6 +1102,15 @@ class DedupConfig:
             raise ValueError("similarity_threshold must be in (0, 1]")
 
 
+@functools.lru_cache(maxsize=65536)
+def _cached_base_hash(shingle: tuple[str, ...]) -> int:
+    payload = b"\x1f".join(token.encode("utf-8") for token in shingle)
+    return int.from_bytes(
+        hashlib.blake2b(payload, digest_size=8, person=b"corpus42").digest(),
+        "big",
+    )
+
+
 class MinHasher:
     def __init__(
         self,
@@ -1147,20 +1162,25 @@ class MinHasher:
 
     @staticmethod
     def _base_hash(shingle: tuple[str, ...]) -> int:
-        payload = b"\x1f".join(token.encode("utf-8") for token in shingle)
-        return int.from_bytes(
-            hashlib.blake2b(payload, digest_size=8, person=b"corpus42").digest(), "big"
-        )
+        return _cached_base_hash(shingle)
 
-    def signature(self, text: str) -> tuple[int, ...]:
-        shingles = self.shingles(text)
+    def signature_from_shingles(
+        self,
+        shingles: frozenset[tuple[str, ...]] | set[tuple[str, ...]],
+    ) -> tuple[int, ...]:
         if not shingles:
             return (0,) * self._num_permutations
-        base_hashes = tuple(self._base_hash(shingle) for shingle in shingles)
-        return tuple(
-            min(_splitmix64(base_hash ^ seed) for base_hash in base_hashes)
-            for seed in self._seeds
-        )
+        base_hashes = [self._base_hash(shingle) for shingle in shingles]
+        minima = [UINT64_MASK] * self._num_permutations
+        for base_hash in base_hashes:
+            for index, seed in enumerate(self._seeds):
+                value = _splitmix64(base_hash ^ seed)
+                if value < minima[index]:
+                    minima[index] = value
+        return tuple(minima)
+
+    def signature(self, text: str) -> tuple[int, ...]:
+        return self.signature_from_shingles(self.shingles(text))
 
     def similarity(self, first: tuple[int, ...], second: tuple[int, ...]) -> float:
         if len(first) != self._num_permutations or len(second) != self._num_permutations:
@@ -1257,7 +1277,8 @@ class Dedup:
                 estimated_jaccard=1.0,
             )
 
-        if not self.hasher.tokens(document.text):
+        shingles = self.hasher.shingles(document.text)
+        if not shingles:
             self._exact[document.sha256] = (document.shard_id, document.doc_id)
             return DedupVerdict(
                 verdict="keep",
@@ -1266,7 +1287,7 @@ class Dedup:
                 estimated_jaccard=None,
             )
 
-        signature = self.hasher.signature(document.text)
+        signature = self.hasher.signature_from_shingles(shingles)
         best: LSHCandidate | None = None
         best_similarity = -1.0
         for candidate in self.index.query(signature):
@@ -1747,6 +1768,7 @@ class CorpusPipeline:
             output_part = plan.output_path.with_name(plan.output_path.name + ".part")
             documents: list[DocumentRecord] = []
             written_bytes = 0
+            output_hasher = hashlib.sha256()
             try:
                 with plan.cache_path.open("rb") as compressed:
                     iterator = ZstdDocIterator(compressed, shard_id=plan.shard_id)
@@ -1760,7 +1782,10 @@ class CorpusPipeline:
                             verdict = dedup.classify(document)
                             if verdict.verdict == "keep":
                                 offset = output.tell()
-                                output.write(document.raw + b"\n")
+                                output.write(document.raw)
+                                output.write(b"\n")
+                                output_hasher.update(document.raw)
+                                output_hasher.update(b"\n")
                                 documents.append(
                                     DocumentRecord(
                                         doc_id=document.doc_id,
@@ -1810,7 +1835,7 @@ class CorpusPipeline:
                     compressed_sha256=result.sha256,
                     decompressed_bytes=iterator.bytes_read,
                     output_bytes=output_bytes,
-                    output_sha256=_sha256_file(plan.output_path),
+                    output_sha256=output_hasher.hexdigest(),
                     documents=tuple(documents),
                 )
             )

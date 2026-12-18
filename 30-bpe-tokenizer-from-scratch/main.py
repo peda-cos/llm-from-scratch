@@ -32,6 +32,9 @@ class BPETokenizer:
         self.token_bytes: dict[int, bytes] = {}
         self._merge_ranks: dict[tuple[int, int], int] = {}
         self._encode_cache: dict[str, tuple[int, ...]] = {}
+        self._special_split = re.compile(
+            "(" + "|".join(re.escape(token) for token in self.specials) + ")"
+        )
         self._reset()
 
     @property
@@ -69,16 +72,20 @@ class BPETokenizer:
 
         self._reset()
         word_counts = Counter(self.pretokenize(text))
-        words: list[tuple[tuple[int, ...], int]] = [
-            (tuple(word.encode("utf-8")), frequency)
-            for word, frequency in word_counts.items()
-        ]
+        words: list[list[int]] = []
+        frequencies: list[int] = []
+        pair_counts: Counter[tuple[int, int]] = Counter()
+        pair_words: dict[tuple[int, int], set[int]] = {}
+        for word, frequency in word_counts.items():
+            symbols = list(word.encode("utf-8"))
+            index = len(words)
+            words.append(symbols)
+            frequencies.append(frequency)
+            for pair in zip(symbols, symbols[1:]):
+                pair_counts[pair] += frequency
+                pair_words.setdefault(pair, set()).add(index)
 
         while self.vocab_size < vocab_size:
-            pair_counts: Counter[tuple[int, int]] = Counter()
-            for symbols, frequency in words:
-                for left, right in zip(symbols, symbols[1:]):
-                    pair_counts[(left, right)] += frequency
             if not pair_counts:
                 break
 
@@ -92,10 +99,29 @@ class BPETokenizer:
             )
             self.merges.append((pair[0], pair[1], new_id))
             self._merge_ranks[pair] = len(self.merges) - 1
-            words = [
-                (tuple(self._merge_symbols(symbols, pair, new_id)), frequency)
-                for symbols, frequency in words
-            ]
+
+            holders = pair_words.pop(pair, None)
+            affected = sorted(holders) if holders is not None else []
+            for index in affected:
+                symbols = words[index]
+                frequency = frequencies[index]
+                old_pairs = Counter(zip(symbols, symbols[1:]))
+                for old_pair, occurrences in old_pairs.items():
+                    remaining = pair_counts[old_pair] - occurrences * frequency
+                    if remaining > 0:
+                        pair_counts[old_pair] = remaining
+                    else:
+                        del pair_counts[old_pair]
+                    old_holders = pair_words.get(old_pair)
+                    if old_holders is not None:
+                        old_holders.discard(index)
+                        if not old_holders:
+                            del pair_words[old_pair]
+                merged = self._merge_symbols(symbols, pair, new_id)
+                for new_pair in zip(merged, merged[1:]):
+                    pair_counts[new_pair] += frequency
+                    pair_words.setdefault(new_pair, set()).add(index)
+                words[index] = merged
 
         return self
 
@@ -132,9 +158,8 @@ class BPETokenizer:
         if not allow_special:
             return self._encode_plain(text)
 
-        pattern = "(" + "|".join(re.escape(token) for token in self.specials) + ")"
         ids: list[int] = []
-        for part in re.split(pattern, text):
+        for part in self._special_split.split(text):
             if not part:
                 continue
             special_id = self.specials.get(part)

@@ -96,6 +96,7 @@ class LearnedPositionalEmbedding(nn.Module):
     max_context_length: int
     dim: int
     embedding: nn.Embedding
+    position_ids: Tensor
 
     def __init__(
         self,
@@ -119,13 +120,15 @@ class LearnedPositionalEmbedding(nn.Module):
             with torch.random.fork_rng():
                 self.embedding = nn.Embedding(self.max_context_length, self.dim)
         _init_normal(self.embedding.weight, init_std, seed)
+        self.register_buffer(
+            "position_ids",
+            torch.arange(self.max_context_length, dtype=torch.long),
+            persistent=False,
+        )
 
     def forward(self, seq_len: int) -> Tensor:
         _check_seq_len(seq_len, self.max_context_length)
-        positions = torch.arange(
-            seq_len, dtype=torch.long, device=self.embedding.weight.device
-        )
-        embedded: Tensor = self.embedding(positions)
+        embedded: Tensor = self.embedding(self.position_ids[:seq_len])
         return embedded.unsqueeze(0)
 
 

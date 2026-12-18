@@ -4,7 +4,10 @@ import argparse
 import ast
 import builtins
 import errno
+import functools
 import hashlib
+import http.client
+import io
 import json
 import math
 import operator
@@ -12,8 +15,10 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
-import urllib.request
+import urllib.error
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -402,6 +407,7 @@ def load_all_tasks(task_dir: Path) -> dict[str, list[Example]]:
     return tasks
 
 
+@functools.lru_cache(maxsize=4096)
 def normalize_text(text: str) -> str:
     return " ".join(text.lower().split())
 
@@ -451,14 +457,15 @@ def _lcs_length(left: Sequence[str], right: Sequence[str]) -> int:
     if not left or not right:
         return 0
     previous = [0] * (len(right) + 1)
+    current = [0] * (len(right) + 1)
     for left_token in left:
-        current = [0] * (len(right) + 1)
+        current[0] = 0
         for index, right_token in enumerate(right, start=1):
             if left_token == right_token:
                 current[index] = previous[index - 1] + 1
             else:
                 current[index] = max(previous[index], current[index - 1])
-        previous = current
+        previous, current = current, previous
     return previous[-1]
 
 
@@ -662,20 +669,87 @@ class ToyAdapter:
 HttpTransport = Callable[[str, Mapping[str, str], bytes, float], bytes]
 
 
-def _urllib_transport(
-    url: str,
-    headers: Mapping[str, str],
-    body: bytes,
-    timeout: float,
-) -> bytes:
-    request = urllib.request.Request(
-        url,
-        data=body,
-        headers=dict(headers),
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return cast(bytes, response.read())
+class _KeepAliveConnection:
+    """One persistent HTTP(S) connection for an adapter's fixed endpoint."""
+
+    def __init__(self) -> None:
+        self._connection: http.client.HTTPConnection | None = None
+        self._key: tuple[str, str, int | None] | None = None
+        self._lock = threading.Lock()
+
+    def _close_current(self) -> None:
+        connection = self._connection
+        self._connection = None
+        self._key = None
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_current()
+
+    def post(
+        self,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        timeout: float,
+    ) -> bytes:
+        split = urllib.parse.urlsplit(url)
+        scheme = split.scheme.lower()
+        host = split.hostname
+        if scheme not in {"http", "https"} or host is None:
+            raise ValueError(f"unsupported endpoint: {url!r}")
+        try:
+            port = split.port
+        except ValueError as exc:
+            raise ValueError(f"invalid endpoint port: {url!r}") from exc
+        key = (scheme, host, port)
+        target = split.path or "/"
+        if split.query:
+            target = f"{target}?{split.query}"
+        with self._lock:
+            connection = self._connection
+            if connection is None or self._key != key:
+                self._close_current()
+                connection_type = (
+                    http.client.HTTPSConnection
+                    if scheme == "https"
+                    else http.client.HTTPConnection
+                )
+                connection = connection_type(host, port, timeout=timeout)
+                self._connection = connection
+                self._key = key
+            request_headers = dict(headers)
+            request_headers.setdefault("Content-Length", str(len(body)))
+            try:
+                connection.request(
+                    "POST", target, body=body, headers=request_headers
+                )
+                response = connection.getresponse()
+                raw = response.read()
+            except (OSError, http.client.HTTPException) as exc:
+                self._close_current()
+                raise urllib.error.URLError(exc) from exc
+            if not 200 <= response.status < 300:
+                status = response.status
+                reason = response.reason
+                response_headers = response.headers
+                if response.will_close:
+                    self._close_current()
+                raise urllib.error.HTTPError(
+                    url,
+                    status,
+                    reason,
+                    response_headers,
+                    io.BytesIO(raw),
+                )
+            if response.will_close:
+                self._close_current()
+            return raw
 
 
 class HttpAdapter:
@@ -695,26 +769,41 @@ class HttpAdapter:
         if not math.isfinite(float(timeout)) or timeout <= 0:
             raise ValueError("timeout must be positive and finite")
         self._endpoint = endpoint
-        self._api_key = api_key
         self._model = model
         self._timeout = float(timeout)
-        self._transport = transport if transport is not None else _urllib_transport
+        self._transport = transport
+        self._keepalive = (
+            _KeepAliveConnection() if transport is None else None
+        )
+        self._headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if api_key is not None:
+            self._headers["Authorization"] = f"Bearer {api_key}"
 
     @property
     def name(self) -> str:
         return f"http:{self._model}"
 
+    def close(self) -> None:
+        if self._keepalive is not None:
+            self._keepalive.close()
+
     def generate(self, prompts: Sequence[str]) -> list[str]:
         answers: list[str] = []
         for prompt in prompts:
             body = json.dumps({"model": self._model, "prompt": prompt}).encode("utf-8")
-            headers = {
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-            }
-            if self._api_key is not None:
-                headers["Authorization"] = f"Bearer {self._api_key}"
-            raw = self._transport(self._endpoint, headers, body, self._timeout)
+            headers = dict(self._headers)
+            if self._keepalive is not None:
+                raw = self._keepalive.post(
+                    self._endpoint, headers, body, self._timeout
+                )
+            else:
+                transport = self._transport
+                if transport is None:
+                    raise RuntimeError("missing HTTP transport")
+                raw = transport(self._endpoint, headers, body, self._timeout)
             parsed: object = json.loads(raw)
             if not isinstance(parsed, dict):
                 raise ValueError("http adapter expected a JSON object response")

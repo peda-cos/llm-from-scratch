@@ -227,6 +227,35 @@ class ClipReport:
     clipped: bool
 
 
+def _scan_gradients(parameters: Iterable[Tensor]) -> tuple[float, bool]:
+    squares_by_device: dict[torch.device, list[Tensor]] = {}
+    flags_by_device: dict[torch.device, list[Tensor]] = {}
+    for parameter in parameters:
+        gradient = parameter.grad
+        if gradient is None:
+            continue
+        squares_by_device.setdefault(gradient.device, []).append(
+            gradient.detach().float().pow(2).sum()
+        )
+        flags_by_device.setdefault(gradient.device, []).append(
+            torch.isfinite(gradient).all().to(dtype=torch.float32)
+        )
+    if not squares_by_device:
+        return 0.0, True
+    total = 0.0
+    all_finite = True
+    for device, squares in squares_by_device.items():
+        flags = flags_by_device[device]
+        values = cast(
+            list[float], torch.stack([*squares, *flags]).tolist()
+        )
+        count = len(squares)
+        total += sum(float(value) for value in values[:count])
+        if any(float(value) == 0.0 for value in values[count:]):
+            all_finite = False
+    return math.sqrt(total), all_finite
+
+
 def global_grad_l2_norm(parameters: Iterable[Tensor]) -> float:
     """L2 norm of all parameter gradients concatenated into one vector.
 
@@ -234,24 +263,38 @@ def global_grad_l2_norm(parameters: Iterable[Tensor]) -> float:
     cannot overflow in the intermediate square.
     """
 
-    total = 0.0
-    for parameter in parameters:
-        gradient = parameter.grad
-        if gradient is not None:
-            total += float(gradient.detach().float().pow(2).sum().item())
-    return math.sqrt(total)
+    return _scan_gradients(parameters)[0]
 
 
 def has_non_finite_grad(parameters: Iterable[Tensor]) -> bool:
     """True when at least one parameter gradient contains NaN or Inf."""
 
-    for parameter in parameters:
-        gradient = parameter.grad
-        if gradient is not None and not bool(
-            torch.isfinite(gradient).all().item()
-        ):
-            return True
-    return False
+    return not _scan_gradients(parameters)[1]
+
+
+def _clip_with_pre_norm(
+    parameters: Sequence[Tensor],
+    max_norm_value: float,
+    pre_clip_norm: float,
+) -> ClipReport:
+    clip_coef = (
+        max_norm_value / (pre_clip_norm + 1e-6)
+        if pre_clip_norm > 0.0
+        else 1.0
+    )
+    if clip_coef < 1.0:
+        for parameter in parameters:
+            gradient = parameter.grad
+            if gradient is not None:
+                gradient.data.mul_(clip_coef)
+        post_clip_norm = global_grad_l2_norm(parameters)
+    else:
+        post_clip_norm = pre_clip_norm
+    return ClipReport(
+        pre_clip_norm=pre_clip_norm,
+        post_clip_norm=post_clip_norm,
+        clipped=pre_clip_norm > max_norm_value,
+    )
 
 
 def clip_global_l2_norm(
@@ -270,15 +313,8 @@ def clip_global_l2_norm(
     if max_norm_value == 0.0:
         raise ValueError("max_norm must be > 0")
     params = tuple(parameters)
-    pre_clip_norm = float(
-        torch.nn.utils.clip_grad_norm_(params, max_norm_value).item()
-    )
-    post_clip_norm = global_grad_l2_norm(params)
-    return ClipReport(
-        pre_clip_norm=pre_clip_norm,
-        post_clip_norm=post_clip_norm,
-        clipped=pre_clip_norm > max_norm_value,
-    )
+    pre_clip_norm, _ = _scan_gradients(params)
+    return _clip_with_pre_norm(params, max_norm_value, pre_clip_norm)
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,8 +504,8 @@ class AmpTrainState:
 
         self.scaler.unscale_(self.optimizer)
         parameters = tuple(self.model.parameters())
-        if has_non_finite_grad(parameters):
-            pre_clip_norm = global_grad_l2_norm(parameters)
+        pre_clip_norm, all_finite = _scan_gradients(parameters)
+        if not all_finite:
             # The unscaled gradient scan recorded found_inf; update() halves
             # the factor and resets the growth tracker.
             self.scaler.update()
@@ -484,7 +520,9 @@ class AmpTrainState:
                 grad_l2_pre_clip=pre_clip_norm,
             )
 
-        report = clip_global_l2_norm(parameters, self.max_grad_norm)
+        report = _clip_with_pre_norm(
+            parameters, self.max_grad_norm, pre_clip_norm
+        )
         self.scaler.step(self.optimizer)
         self.scaler.update()
         self.global_step += 1

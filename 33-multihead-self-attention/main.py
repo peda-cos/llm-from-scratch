@@ -205,6 +205,7 @@ class _ToyLanguageModel(nn.Module):
     attention: MultiHeadSelfAttention
     lm_head: nn.Linear
     max_context_length: int
+    position_ids: Tensor
 
     def __init__(
         self,
@@ -269,6 +270,11 @@ class _ToyLanguageModel(nn.Module):
             std=0.02,
             generator=generator,
         )
+        self.register_buffer(
+            "position_ids",
+            torch.arange(self.max_context_length, dtype=torch.long),
+            persistent=False,
+        )
 
     def embed(self, ids: Tensor) -> Tensor:
         if ids.ndim != 2:
@@ -285,10 +291,9 @@ class _ToyLanguageModel(nn.Module):
                 f"sequence length {length} exceeds "
                 f"max_context_length {self.max_context_length}"
             )
-        positions = torch.arange(length, device=ids.device)
         embedded: Tensor = self.token_embedding(
             ids
-        ) + self.position_embedding(positions).unsqueeze(0)
+        ) + self.position_embedding(self.position_ids[:length]).unsqueeze(0)
         return embedded
 
     def forward(self, ids: Tensor) -> tuple[Tensor, Tensor]:

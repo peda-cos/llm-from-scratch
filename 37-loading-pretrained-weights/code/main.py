@@ -1082,13 +1082,25 @@ def load_safetensors(
             )
 
         expected_head_shape = (model.config.vocab_size, model.config.d_model)
+        cached_wte: Tensor | None = None
         for lm_source, lm_shape in lm_head_sources:
             if lm_shape != expected_head_shape or wte_source is None:
                 report.unexpected.append(lm_source)
                 continue
-            if torch.equal(
-                handle.get_tensor(lm_source), handle.get_tensor(wte_source)
-            ):
+            if cached_wte is None:
+                cached_wte = handle.get_tensor(wte_source)
+            head_slice = handle.get_slice(lm_source)
+            block_rows = max(1, min(expected_head_shape[0], 1024))
+            equal = True
+            for row_start in range(0, expected_head_shape[0], block_rows):
+                row_stop = min(row_start + block_rows, expected_head_shape[0])
+                if not torch.equal(
+                    cached_wte[row_start:row_stop],
+                    head_slice[row_start:row_stop, :],
+                ):
+                    equal = False
+                    break
+            if equal:
                 report.ignored.append(lm_source)
             else:
                 report.unexpected.append(lm_source)
@@ -1109,7 +1121,11 @@ def load_safetensors(
                 source_shape,
                 local_shape,
             ) in plan:
-                tensor = handle.get_tensor(source)
+                if source == wte_source and cached_wte is not None:
+                    tensor = cached_wte
+                    cached_wte = None
+                else:
+                    tensor = handle.get_tensor(source)
                 if transpose:
                     tensor = tensor.t()
                 parameter = params[target]

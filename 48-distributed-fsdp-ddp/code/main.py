@@ -229,6 +229,53 @@ def _require_matching_world_size(world_size: int) -> int:
     return world_size
 
 
+def _group_tensors(
+    tensors: Sequence[Tensor],
+) -> list[tuple[torch.device, torch.dtype, list[Tensor]]]:
+    groups: dict[
+        tuple[str, str], tuple[torch.device, torch.dtype, list[Tensor]]
+    ] = {}
+    for tensor in tensors:
+        key = (str(tensor.device), str(tensor.dtype))
+        entry = groups.get(key)
+        if entry is None:
+            entry = (tensor.device, tensor.dtype, [])
+            groups[key] = entry
+        entry[2].append(tensor)
+    return list(groups.values())
+
+
+def _flatten_tensors(tensors: Sequence[Tensor]) -> Tensor:
+    device = tensors[0].device
+    dtype = tensors[0].dtype
+    total = sum(tensor.numel() for tensor in tensors)
+    flat = torch.empty(total, dtype=dtype, device=device)
+    offset = 0
+    for tensor in tensors:
+        count = tensor.numel()
+        if count:
+            flat[offset : offset + count].copy_(tensor.detach().reshape(-1))
+            offset += count
+    return flat
+
+
+def _unflatten_into(tensors: Sequence[Tensor], flat: Tensor) -> None:
+    offset = 0
+    for tensor in tensors:
+        count = tensor.numel()
+        if count:
+            tensor.data.copy_(flat[offset : offset + count].view_as(tensor.data))
+            offset += count
+
+
+def _sum_squared_scalars(scalars: Sequence[Tensor]) -> float:
+    total = 0.0
+    for _device, _dtype, group in _group_tensors(scalars):
+        values = cast(list[float], torch.stack(group).tolist())
+        total += sum(float(value) for value in values)
+    return total
+
+
 def all_reduce_grads_(
     module: nn.Module,
     world_size: int,
@@ -237,19 +284,26 @@ def all_reduce_grads_(
     _require_matching_world_size(world_size)
     if reduce_mode not in REDUCE_MODES:
         raise ValueError(f"reduce_mode must be one of {', '.join(REDUCE_MODES)}")
-    reduced = 0
-    for parameter in module.parameters():
+    parameters = list(module.parameters())
+    grads: list[Tensor] = []
+    for parameter in parameters:
         grad = parameter.grad
         if grad is None:
             grad = torch.zeros_like(parameter.data)
             parameter.grad = grad
+        grads.append(grad)
+    for _device, _dtype, group in _group_tensors(grads):
+        total = sum(grad.numel() for grad in group)
+        if total == 0:
+            continue
+        flat = _flatten_tensors(group)
         if reduce_mode == "sum":
-            dist.all_reduce(grad.data, op=dist.ReduceOp.SUM)
-            grad.data.div_(world_size)
+            dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+            flat.div_(world_size)
         else:
-            dist.all_reduce(grad.data, op=dist.ReduceOp.AVG)
-        reduced += 1
-    return reduced
+            dist.all_reduce(flat, op=dist.ReduceOp.AVG)
+        _unflatten_into(group, flat)
+    return len(parameters)
 
 
 class MinimalDDP(nn.Module):
@@ -281,8 +335,14 @@ class MinimalDDP(nn.Module):
         self.world_size = resolved_world_size
         self.reduce_mode = reduce_mode
         # Rank 0 is the canonical initialization; every other seed is irrelevant.
-        for tensor in (*module.parameters(), *module.buffers()):
-            dist.broadcast(tensor.data, src=0)
+        state = [*module.parameters(), *module.buffers()]
+        for _device, _dtype, group in _group_tensors(state):
+            total = sum(tensor.numel() for tensor in group)
+            if total == 0:
+                continue
+            flat = _flatten_tensors(group)
+            dist.broadcast(flat, src=0)
+            _unflatten_into(group, flat)
 
     def forward(self, inputs: Tensor) -> Tensor:
         return cast(Tensor, self.module(inputs))
@@ -300,12 +360,13 @@ def mean_loss_across_ranks(loss: Tensor, world_size: int) -> float:
 
 
 def grad_l2_norm(module: nn.Module) -> float:
-    total = 0.0
+    squares: list[Tensor] = []
     for parameter in module.parameters():
-        if parameter.grad is None:
+        gradient = parameter.grad
+        if gradient is None:
             raise RuntimeError("every parameter must have a gradient")
-        total += float(parameter.grad.detach().pow(2).sum().item())
-    return math.sqrt(total)
+        squares.append(gradient.detach().pow(2).sum())
+    return math.sqrt(_sum_squared_scalars(squares))
 
 
 def _model_state_tensors(module: nn.Module) -> Iterator[Tensor]:
@@ -794,9 +855,8 @@ def full_batch_gradient(
 
 
 def _grad_l2_norm(gradients: Mapping[str, Tensor]) -> float:
-    return math.sqrt(
-        sum(float(gradient.detach().pow(2).sum().item()) for gradient in gradients.values())
-    )
+    squares = [gradient.detach().pow(2).sum() for gradient in gradients.values()]
+    return math.sqrt(_sum_squared_scalars(squares))
 
 
 def max_abs_grad_diff(

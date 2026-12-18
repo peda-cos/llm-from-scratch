@@ -352,7 +352,7 @@ def write_shard_index(path: Path, index: ShardIndex) -> None:
         raise
 
 
-def _token_array(tokens: Sequence[int]) -> TokenArray:
+def _token_array(tokens: Sequence[int] | NDArray[Any]) -> TokenArray:
     try:
         raw = np.asarray(tokens)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -361,6 +361,8 @@ def _token_array(tokens: Sequence[int]) -> TokenArray:
         raise TokenValueError(f"tokens must be one-dimensional, got shape {raw.shape}")
     if raw.size == 0:
         return np.empty(0, dtype=TOKENS_DTYPE)
+    if raw.dtype == TOKENS_DTYPE:
+        return np.ascontiguousarray(raw)
     if raw.dtype.kind not in {"i", "u"}:
         raise TokenValueError(f"tokens must be integers, got dtype {raw.dtype}")
     minimum = int(raw.min())
@@ -437,7 +439,7 @@ class HDF5ShardWriter:
         self._dataset.flush()
         self._hasher.update(self._buffer[:count])
 
-    def append(self, tokens: Sequence[int]) -> None:
+    def append(self, tokens: Sequence[int] | NDArray[Any]) -> None:
         self._ensure_open()
         values = _token_array(tokens)
         if values.size == 0:
@@ -573,6 +575,7 @@ class ShardedTokenizationPipeline:
         self._output_dir.mkdir(parents=True, exist_ok=True)
         records: list[ShardRecord] = []
         boundary = self._tokenizer.boundary_token_id
+        boundary_tokens = np.asarray([boundary], dtype=TOKENS_DTYPE)
 
         for shard_id, documents in shards.items():
             if not _SHARD_ID_RE.fullmatch(shard_id):
@@ -600,18 +603,19 @@ class ShardedTokenizationPipeline:
                         raise TokenValueError(
                             f"{shard_id}/{document.document_id}: encode must return a sequence of ints"
                         )
-                    for token in encoded:
-                        if (
-                            isinstance(token, bool)
-                            or not isinstance(token, int)
-                            or not 0 <= token < self._tokenizer.vocab_size
-                            or token == boundary
-                        ):
+                    values = _token_array(encoded)
+                    if values.size:
+                        maximum = int(values.max())
+                        if maximum >= self._tokenizer.vocab_size:
                             raise TokenValueError(
-                                f"{shard_id}/{document.document_id}: invalid token id {token!r}"
+                                f"{shard_id}/{document.document_id}: invalid token id {maximum!r}"
                             )
-                    writer.append(encoded)
-                    writer.append([boundary])
+                        if bool(np.any(values == boundary)):
+                            raise TokenValueError(
+                                f"{shard_id}/{document.document_id}: invalid token id {boundary!r}"
+                            )
+                    writer.append(values)
+                    writer.append(boundary_tokens)
                     document_count += 1
                 stats = writer.close()
                 os.replace(partial_path, final_path)
@@ -804,24 +808,11 @@ class MmapTokenStore:
     def boundary_token_id(self) -> int:
         return self._index.boundary_token_id
 
-    def get_slice(self, start: int, stop: int) -> TokenArray:
+    def _read_slice_into(
+        self, begin: int, end: int, output: TokenArray
+    ) -> None:
         if self._closed:
             raise ClosedStoreError("cannot read from a closed MmapTokenStore")
-        if isinstance(start, bool) or isinstance(stop, bool):
-            raise TypeError("start and stop must be integers")
-        try:
-            begin = operator.index(start)
-            end = operator.index(stop)
-        except TypeError as exc:
-            raise TypeError("start and stop must be integers") from exc
-        if begin < 0 or end > self._num_tokens:
-            raise IndexError(
-                f"slice {begin}:{end} is outside 0:{self._num_tokens}"
-            )
-        if begin > end:
-            raise ValueError("start must not be greater than stop")
-
-        output: TokenArray = np.empty(end - begin, dtype=TOKENS_DTYPE)
         position = begin
         destination = 0
         while position < end:
@@ -846,6 +837,26 @@ class MmapTokenStore:
             )
             position += take
             destination += take
+
+    def get_slice(self, start: int, stop: int) -> TokenArray:
+        if self._closed:
+            raise ClosedStoreError("cannot read from a closed MmapTokenStore")
+        if isinstance(start, bool) or isinstance(stop, bool):
+            raise TypeError("start and stop must be integers")
+        try:
+            begin = operator.index(start)
+            end = operator.index(stop)
+        except TypeError as exc:
+            raise TypeError("start and stop must be integers") from exc
+        if begin < 0 or end > self._num_tokens:
+            raise IndexError(
+                f"slice {begin}:{end} is outside 0:{self._num_tokens}"
+            )
+        if begin > end:
+            raise ValueError("start must not be greater than stop")
+
+        output: TokenArray = np.empty(end - begin, dtype=TOKENS_DTYPE)
+        self._read_slice_into(begin, end, output)
         return output
 
     def close(self) -> None:
@@ -891,6 +902,7 @@ def verify_shards(
     shards_checked = 0
     tokens_checked = 0
     bytes_checked = 0
+    block: TokenArray = np.empty(block_tokens, dtype=TOKENS_DTYPE)
 
     for record in index.shards:
         path = source.parent / record.path
@@ -915,8 +927,9 @@ def verify_shards(
                 hasher = hashlib.sha256()
                 for start in range(0, token_count, block_tokens):
                     stop = min(start + block_tokens, token_count)
-                    block = np.asarray(dataset[start:stop], dtype=TOKENS_DTYPE)
-                    hasher.update(block)
+                    count = stop - start
+                    dataset.read_direct(block[:count], np.s_[start:stop])
+                    hasher.update(block[:count])
                 actual_hash = hasher.hexdigest()
         except OSError as exc:
             raise ShardFormatError(
@@ -964,6 +977,9 @@ class SlidingWindowDataloader:
         self._batch_size = batch_size
         self._max_start = store.num_tokens - (window_size + 1)
         self._rng = np.random.Generator(np.random.PCG64(seed))
+        self._scratch: TokenArray = np.empty(
+            window_size + 1, dtype=TOKENS_DTYPE
+        )
 
     @property
     def window_size(self) -> int:
@@ -992,11 +1008,11 @@ class SlidingWindowDataloader:
         )
         for row, raw_start in enumerate(starts):
             start = int(raw_start)
-            window = self._store.get_slice(
-                start, start + self._window_size + 1
+            self._store._read_slice_into(
+                start, start + self._window_size + 1, self._scratch
             )
-            inputs[row] = window[:-1]
-            targets[row] = window[1:]
+            inputs[row] = self._scratch[:-1]
+            targets[row] = self._scratch[1:]
         return inputs, targets
 
     def iter_batches(self, num_batches: int) -> Iterator[TokenBatch]:

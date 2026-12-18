@@ -291,13 +291,19 @@ def no_sync_context(model: nn.Module) -> Generator[None, None, None]:
 
 
 def grad_l2_norm(parameters: Iterable[Tensor]) -> float:
-    squared = 0.0
+    groups: dict[tuple[str, str], list[Tensor]] = {}
     for parameter in parameters:
-        if parameter.grad is None:
+        gradient = parameter.grad
+        if gradient is None:
             continue
-        squared += float(
-            parameter.grad.detach().to(torch.float64).pow(2).sum().item()
+        key = (str(gradient.device), str(gradient.dtype))
+        groups.setdefault(key, []).append(
+            gradient.detach().to(torch.float64).pow(2).sum()
         )
+    squared = 0.0
+    for group in groups.values():
+        values = cast(list[float], torch.stack(group).tolist())
+        squared += sum(float(value) for value in values)
     return math.sqrt(squared)
 
 

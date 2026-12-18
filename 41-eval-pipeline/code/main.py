@@ -292,6 +292,8 @@ class TokenBlock(nn.Module):
 class TinyGPT(nn.Module):
     """Decoder-only transformer with a tied language-model head."""
 
+    position_ids: Tensor
+
     def __init__(
         self,
         config: ModelConfig | None = None,
@@ -310,6 +312,11 @@ class TinyGPT(nn.Module):
             VOCAB_SIZE, config.hidden, padding_idx=PAD_ID
         )
         self.position_embedding = nn.Embedding(config.max_len, config.hidden)
+        self.register_buffer(
+            "position_ids",
+            torch.arange(config.max_len, dtype=torch.long),
+            persistent=False,
+        )
         self.blocks = nn.ModuleList(
             [
                 TokenBlock(
@@ -373,9 +380,8 @@ class TinyGPT(nn.Module):
         ):
             raise ValueError("token ids must be in [0, vocab_size)")
 
-        positions = torch.arange(length, device=token_ids.device)
         hidden = self.token_embedding(token_ids) + self.position_embedding(
-            positions
+            self.position_ids[:length]
         )
         for block in self.blocks:
             hidden = block(hidden)
